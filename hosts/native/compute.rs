@@ -537,6 +537,14 @@ fn combine(kind: &str, op: &str, a: &[u32], b: &[u32]) -> Vec<u32> {
         _ => vec![match op { "sum" => a[0].wrapping_add(b[0]), "min" => a[0].min(b[0]), _ => a[0].max(b[0]) }],
     }
 }
+// Find one contiguous element span to keep queue writes bounded.
+fn changed_elements(previous: &[u32], next: &[u32], stride: usize) -> Option<(usize, usize)> {
+    let first = previous.iter().zip(next).position(|(a, b)| a != b)?;
+    let tail = previous[first..].iter().zip(&next[first..]).rev().position(|(a, b)| a != b)
+        .expect("first differing word");
+    Some((first / stride, (next.len() - 1 - tail) / stride + 1))
+}
+
 enum State {
     Cpu(CpuSession),
     Gpu(device::Resident),
@@ -546,6 +554,7 @@ struct Session {
     state: State,
     reason: Value,
     input_lengths: BTreeMap<String, usize>,
+    retained_writes: BTreeMap<String, Data>,
 }
 pub struct Engine {
     manifest: Value,
@@ -670,7 +679,8 @@ impl Engine {
         };
         self.next_session += 1;
         let input_lengths = p.inputs.iter().map(|(name, r)| (name.clone(), p.constants[r.index].count)).collect();
-        self.sessions.insert(id, Session { plan: p, state, reason: reason.clone(), input_lengths });
+        self.sessions.insert(id, Session { plan: p, state, reason: reason.clone(), input_lengths,
+            retained_writes: BTreeMap::new() });
         Ok(json!({"session": id, "backend": name, "reason": reason, "counters": {"upload_bytes": upload}}))
     }
     /// Run more iterations. Nothing is read back; GPU work is submitted and
@@ -724,6 +734,7 @@ impl Engine {
         let r = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
         let d = pack(value, &r.ty)?;
         let count = d.count;
+        s.retained_writes.remove(input);
         let result = match &mut s.state {
             State::Cpu(c) => cpu_write(&s.plan, c, input, d),
             State::Gpu(g) => {
@@ -734,6 +745,43 @@ impl Engine {
         s.input_lengths.insert(input.into(), count);
         Ok(result)
     }
+    /// Replace an independent List, retaining the packed value for comparison with the next update.
+    /// When the length is stable, overwrite the span from the first through the last changed element.
+    pub fn write_changed(&mut self, session: u64, input: &str, value: &Value) -> Result<Value> {
+        let s = self.sessions.get_mut(&session).ok_or("unknown session")?;
+        let reference = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
+        if reference.ty["kind"] != "list" || s.plan.feedback.contains_key(input) {
+            return Err("change-tracked writes require an independent List input".into());
+        }
+        let next = pack(value, &reference.ty)?;
+        check_write(&s.plan, input, &next)?;
+        let count = next.count;
+        let result = match &mut s.state {
+            State::Cpu(cpu) => cpu_write(&s.plan, cpu, input, next)?,
+            State::Gpu(resident) => {
+                let device = self.gpu.as_ref().ok_or("GPU unavailable")?;
+                let previous = s.retained_writes.remove(input);
+                let written = if let Some(previous) = previous.filter(|value| value.count == count) {
+                    let stride = width(&reference.ty["element"]);
+                    match changed_elements(&previous.words, &next.words, stride) {
+                        Some((start, end)) => {
+                            let span = Data { words: Arc::new(next.words[start * stride..end * stride].to_vec()),
+                                count: end - start, finite: next.finite };
+                            device.write_ranges(resident, &s.plan, input, &[(start * stride, span)])?
+                        }
+                        None => json!({"counters": {"upload_bytes": 0}}),
+                    }
+                } else {
+                    device.write(resident, &s.plan, input, &next)?
+                };
+                s.retained_writes.insert(input.into(), next);
+                written
+            }
+        };
+        s.input_lengths.insert(input.into(), count);
+        Ok(result)
+    }
+
     /// Overwrite ordered, disjoint element ranges of an independent List input.
     /// The current length and allocation are preserved. The entire batch is
     /// validated before any payload words are published.
@@ -764,6 +812,9 @@ impl Engine {
             if !data.words.is_empty() {
                 packed.push((start * stride, data));
             }
+        }
+        if !packed.is_empty() {
+            s.retained_writes.remove(input);
         }
         match &mut s.state {
             State::Gpu(resident) => self.gpu.as_ref().ok_or("GPU unavailable")?

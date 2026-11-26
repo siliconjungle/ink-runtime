@@ -21,6 +21,16 @@ const fail = (s) => {
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+// Compare device words, including the sign bit of zero and explicit float payloads.
+function changedElements(previous, next, stride) {
+  let first = 0;
+  while (first < next.length && previous[first] === next[first]) first++;
+  if (first === next.length) return null;
+  let last = next.length - 1;
+  while (last > first && previous[last] === next[last]) last--;
+  return [Math.floor(first / stride), Math.floor(last / stride) + 1];
+}
+
 
 function compilePlan(plan, functions, native = false, literal = false) {
   if (
@@ -622,6 +632,7 @@ export async function loadInk(
       if(!state){await ensureCpu();state={cpu:cpuOpen(p)};}
       let ended=false;
       const inputLengths = new Map([...p.inputs].map(([input, reference]) => [input, reference.count]));
+      const retainedWrites = new Map();
       const name=state.gpu?'gpu':'cpu';
       const guard=()=>{if(closed)fail('Ink runtime is closed');if(ended)fail('session closed');};
       const session={
@@ -652,8 +663,38 @@ export async function loadInk(
           const r=p.inputs.get(input);if(!r)fail('unknown pipeline input');
           const d=pack(value,r.type);
           checkWrite(p,input,d);
+          retainedWrites.delete(input);
           const result = state.cpu ? cpuWrite(p,state.cpu,input,d) : await adapter.write(state.gpu,p,input,d);
           inputLengths.set(input,d.count);
+          return result;
+        }),
+        // Replace an independent List and retain its packed value for the next update.
+        writeChanged: (input, value) => serial(async () => {
+          guard();
+          const reference = p.inputs.get(input);
+          if (!reference || reference.type.kind !== 'list' || p.feedback.has(input)) {
+            fail('change-tracked writes require an independent List input');
+          }
+          const data = pack(value, reference.type);
+          checkWrite(p,input,data);
+          let result;
+          if (state.cpu) {
+            result = cpuWrite(p,state.cpu,input,data);
+          } else {
+            const previous = retainedWrites.get(input);
+            retainedWrites.delete(input);
+            if (previous?.count === data.count) {
+              const stride = width(reference.type.element);
+              const span = changedElements(previous.words, data.words, stride);
+              result = span ? await adapter.writeRanges(state.gpu,p,input,[{
+                wordOffset: span[0] * stride, words: data.words.subarray(span[0] * stride, span[1] * stride),
+              }]) : {counters:{upload_bytes:0}};
+            } else {
+              result = await adapter.write(state.gpu,p,input,data);
+            }
+            retainedWrites.set(input,data);
+          }
+          inputLengths.set(input,data.count);
           return result;
         }),
         writeRanges: (input, ranges) => serial(async () => {
@@ -677,6 +718,7 @@ export async function loadInk(
             end = start + data.count;
             return {wordOffset: start * stride, words: data.words, finite: data.finite};
           });
+          if (packed.some(range => range.words.length)) retainedWrites.delete(input);
           if (state.gpu) return adapter.writeRanges(state.gpu,p,input,packed);
           if (!packed.some(range => range.words.length)) return {counters:{upload_bytes:0}};
           // A CPU output can share this array. Publish a fresh input so the
@@ -701,6 +743,7 @@ export async function loadInk(
           if(!(source.state.gpu?.iteration??source.state.cpu?.iteration??0))fail('source session has not run an iteration');
           const capacity=source.p.steps[index].count;
           if(Number.isSafeInteger(capacity)&&capacity>reference.count)fail('resident value exceeds input capacity');
+          retainedWrites.delete(input);
           if(state.gpu&&source.state.gpu){
             const result = await adapter.copyFrom(state.gpu,p,input,source.state.gpu,source.p,index);
             inputLengths.set(input,null);
@@ -720,7 +763,7 @@ export async function loadInk(
         buffer:id=>{guard();if(!state.gpu)fail(`session runs on CPU: ${reason}`);const i=p.ids.get(id);if(i===undefined)fail('unknown step');return adapter.view(state.gpu,p,i);},
         // Wait for submitted GPU work (measurement only; reads also wait).
         finish:()=>serial(async()=>{guard();if(state.gpu)await adapter.finish();}),
-        close:()=>serial(()=>{if(ended)return;ended=true;if(state.gpu)adapter.closeSession(state.gpu);state.cpu=null;}),
+        close:()=>serial(()=>{if(ended)return;ended=true;if(state.gpu)adapter.closeSession(state.gpu);state.cpu=null;retainedWrites.clear();}),
       };
       residentSessions.set(session,{p,state,guard,session});
       return session;

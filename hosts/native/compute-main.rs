@@ -49,6 +49,8 @@ fn run() -> Result<(), String> {
                     engine.read(id, q)
                 } else if let Some(w) = call.get("write") {
                     engine.write(id, w["input"].as_str().ok_or("write requires input")?, &w["value"])
+                } else if let Some(w) = call.get("write_changed") {
+                    engine.write_changed(id, w["input"].as_str().ok_or("write_changed requires input")?, &w["value"])
                 } else if let Some(w) = call.get("write_ranges") {
                     let ranges = w["ranges"].as_array().ok_or("write_ranges needs an array")?
                         .iter()

@@ -106,3 +106,17 @@ test('CPU resident writeFrom snapshots values and preserves capacity/lifetime bo
  const out=new Float32Array([0,0,0,77]);assert.equal((await target.readInto('result',out)).count,3);assert.deepEqual(Array.from(new Uint32Array(out.buffer)),[0x80000000,0x7fa12345,0x40400000,0x429a0000]);
  await assert.rejects(target.writeFrom('values',source,'result'),/closed/);await target.close();await small.close();
 }));
+
+test('change-tracked writes keep the CPU value contract and shape checks', async () => fixture(async runtime => {
+ const plan = {inputs: {values: [0, 1, 2]}, steps: [{id: 'result', call: 'f32', args: [{input: 'values'}]}], outputs: ['result']};
+ const session = await runtime.open(plan, {backend: 'cpu'});
+ await session.writeChanged('values', [0, -0, {F32Bits: 0x7fa12345}]);
+ await assert.rejects(session.writeChanged('values', [3, 4]), /keep input shapes/);
+ await session.step();
+ const destination = new Float32Array(3);
+ await session.readInto('result', destination);
+ assert.deepEqual([...new Uint32Array(destination.buffer)], [0, 0x80000000, 0x7fa12345]);
+ const fed = await runtime.open({...plan, feedback: {values: 'result'}}, {backend: 'cpu'});
+ await assert.rejects(fed.writeChanged('values', [3, 4, 5]), /independent List/);
+ await Promise.all([session.close(), fed.close()]);
+}));
