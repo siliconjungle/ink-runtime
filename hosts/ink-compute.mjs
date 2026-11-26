@@ -621,6 +621,7 @@ export async function loadInk(
       }
       if(!state){await ensureCpu();state={cpu:cpuOpen(p)};}
       let ended=false;
+      const inputLengths = new Map([...p.inputs].map(([input, reference]) => [input, reference.count]));
       const name=state.gpu?'gpu':'cpu';
       const guard=()=>{if(closed)fail('Ink runtime is closed');if(ended)fail('session closed');};
       const session={
@@ -650,8 +651,42 @@ export async function loadInk(
           guard();
           const r=p.inputs.get(input);if(!r)fail('unknown pipeline input');
           const d=pack(value,r.type);
-          if(state.cpu)return cpuWrite(p,state.cpu,input,d);
-          checkWrite(p,input,d);return adapter.write(state.gpu,p,input,d);
+          checkWrite(p,input,d);
+          const result = state.cpu ? cpuWrite(p,state.cpu,input,d) : await adapter.write(state.gpu,p,input,d);
+          inputLengths.set(input,d.count);
+          return result;
+        }),
+        writeRanges: (input, ranges) => serial(async () => {
+          guard();
+          const reference = p.inputs.get(input);
+          if (!reference || reference.type.kind !== 'list' || p.feedback.has(input)) {
+            fail('range writes require an independent List input');
+          }
+          const length = inputLengths.get(input);
+          if (length === null) fail('input length is unknown after a resident copy; replace the List first');
+          if (!Array.isArray(ranges)) fail('range writes require an array of ranges');
+          const stride = width(reference.type.element);
+          let end = 0;
+          const packed = ranges.map(range => {
+            const start = range?.start;
+            if (!Number.isSafeInteger(start) || start < end || start > length) {
+              fail('range writes must be ordered, disjoint, and inside the current input');
+            }
+            const data = pack(range.values, reference.type);
+            if (data.count > length - start) fail('range write exceeds the current input length');
+            end = start + data.count;
+            return {wordOffset: start * stride, words: data.words, finite: data.finite};
+          });
+          if (state.gpu) return adapter.writeRanges(state.gpu,p,input,packed);
+          if (!packed.some(range => range.words.length)) return {counters:{upload_bytes:0}};
+          // A CPU output can share this array. Publish a fresh input so the
+          // last completed iteration keeps its values until the next step.
+          const previous = state.cpu.inputs.get(input);
+          const words = previous.words.slice();
+          for (const range of packed) words.set(range.words, range.wordOffset);
+          const finite = previous.finite && packed.every(range => range.finite);
+          state.cpu.inputs.set(input,{...previous,words,finite});
+          return {counters:{upload_bytes:0}};
         }),
         // Copy a source session's current List result into this session's
         // reserved input. Opaque same-runtime handles prevent foreign buffers,
@@ -666,14 +701,18 @@ export async function loadInk(
           if(!(source.state.gpu?.iteration??source.state.cpu?.iteration??0))fail('source session has not run an iteration');
           const capacity=source.p.steps[index].count;
           if(Number.isSafeInteger(capacity)&&capacity>reference.count)fail('resident value exceeds input capacity');
-          if(state.gpu&&source.state.gpu)return adapter.copyFrom(state.gpu,p,input,source.state.gpu,source.p,index);
+          if(state.gpu&&source.state.gpu){
+            const result = await adapter.copyFrom(state.gpu,p,input,source.state.gpu,source.p,index);
+            inputLengths.set(input,null);
+            return result;
+          }
           // Device failure/explicit CPU sessions retain complete semantics.
           let d,readback=0;
           if(source.state.cpu){const value=source.state.cpu.values[index];d={...value,words:value.words.slice()};}
           else{const out=await adapter.read(source.state.gpu,source.p,{outputs:[sourceStep]});d=pack(out.values[sourceStep],type);readback=out.counters.readback_bytes;}
           if(d.count>reference.count)fail('resident value exceeds input capacity');
-          if(state.cpu){if(p.feedback.has(input)&&state.cpu.iteration>0)state.cpu.values[p.feedback.get(input)]=d;state.cpu.inputs.set(input,d);return {counters:{upload_bytes:0,readback_bytes:readback,resident_copy_bytes:d.words.byteLength}};}
-          const out=await adapter.write(state.gpu,p,input,d,true);return {counters:{...out.counters,readback_bytes:readback}};
+          if(state.cpu){if(p.feedback.has(input)&&state.cpu.iteration>0)state.cpu.values[p.feedback.get(input)]=d;state.cpu.inputs.set(input,d);inputLengths.set(input,d.count);return {counters:{upload_bytes:0,readback_bytes:readback,resident_copy_bytes:d.words.byteLength}};}
+          const out=await adapter.write(state.gpu,p,input,d,true);inputLengths.set(input,d.count);return {counters:{...out.counters,readback_bytes:readback}};
         }),
         // The GPU buffer holding a step's current value, for zero-copy use by
         // a renderer on the same device (pass `device` to loadInk). Valid

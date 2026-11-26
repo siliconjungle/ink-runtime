@@ -49,6 +49,16 @@ fn run() -> Result<(), String> {
                     engine.read(id, q)
                 } else if let Some(w) = call.get("write") {
                     engine.write(id, w["input"].as_str().ok_or("write requires input")?, &w["value"])
+                } else if let Some(w) = call.get("write_ranges") {
+                    let ranges = w["ranges"].as_array().ok_or("write_ranges needs an array")?
+                        .iter()
+                        .map(|range| {
+                            let start = range["start"].as_u64().and_then(|n| usize::try_from(n).ok())
+                                .ok_or("invalid range start")?;
+                            Ok::<_, &str>((start, range["values"].clone()))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    engine.write_ranges(id, w["input"].as_str().ok_or("write_ranges requires input")?, &ranges)
                 } else if call.get("close").is_some() {
                     engine.close(id).map(|_| serde_json::json!({"closed": name}))
                 } else {

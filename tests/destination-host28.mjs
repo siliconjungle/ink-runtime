@@ -60,6 +60,39 @@ test('resident CPU readInto preserves raw float payloads and detached tails',asy
  await session.close();assert.equal(backing[3],0x7f800000);await assert.rejects(session.readInto('result',destination),/closed/);
 }));
 
+test('resident range writes validate the entire batch and preserve packed state', async () => fixture(async runtime => {
+ const values = [0, 1, 2, 3];
+ const plan = {inputs: {values}, steps: [{id: 'result', call: 'f32', args: [{input: 'values'}]}], outputs: ['result']};
+ const session = await runtime.open(plan, {backend: 'cpu'});
+ await session.step();
+ await assert.rejects(session.writeRanges('values', [
+   {start: 0, values: [9]}, {start: 4, values: [10]},
+ ]), /input length/);
+ await assert.rejects(session.writeRanges('values', [
+   {start: 1, values: [3, 4]}, {start: 2, values: [5]},
+ ]), /disjoint/);
+ await session.step();
+ assert.deepEqual((await session.read({outputs: ['result']})).values.result, values);
+ const counters = await session.writeRanges('values', [
+   {start: 1, values: [-0, {F32Bits: 0x7fa12345}]},
+   {start: 4, values: []},
+ ]);
+ assert.equal(counters.counters.upload_bytes, 0);
+ assert.deepEqual((await session.read({outputs: ['result']})).values.result, values);
+ await session.step();
+ const output = new Float32Array(4);
+ await session.readInto('result', output);
+ assert.deepEqual([...new Uint32Array(output.buffer)], [0, 0x80000000, 0x7fa12345, 0x40400000]);
+ const target = await runtime.open(plan, {backend: 'cpu'});
+ await target.writeFrom('values', session, 'result');
+ await target.writeRanges('values', [{start: 3, values: [7]}]);
+ await target.step();
+ assert.equal((await target.read({step: 'result', slice: [3, 1]})).value[0], 7);
+ const fed = await runtime.open({...plan, feedback: {values: 'result'}}, {backend: 'cpu'});
+ await assert.rejects(fed.writeRanges('values', [{start: 0, values: [1]}]), /independent List/);
+ await Promise.all([session.close(), target.close(), fed.close()]);
+}));
+
 test('CPU resident writeFrom snapshots values and preserves capacity/lifetime boundaries',async()=>fixture(async runtime=>{
  const plan=(values,name='f32')=>({inputs:{values},steps:[{id:'result',call:name,args:[{input:'values'}]}],outputs:['result']});
  const source=await runtime.open(plan([-0,{F32Bits:0x7fa12345},3]),{backend:'cpu'}),target=await runtime.open(plan([0,0,0,0,0]),{backend:'cpu'}),small=await runtime.open(plan([0]),{backend:'cpu'});

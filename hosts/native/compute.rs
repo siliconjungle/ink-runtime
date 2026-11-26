@@ -545,6 +545,7 @@ struct Session {
     plan: Plan,
     state: State,
     reason: Value,
+    input_lengths: BTreeMap<String, usize>,
 }
 pub struct Engine {
     manifest: Value,
@@ -668,7 +669,8 @@ impl Engine {
             State::Gpu(_) => ("gpu", p.constants.iter().map(|c| (c.words.len() + 1) * 4).sum::<usize>()),
         };
         self.next_session += 1;
-        self.sessions.insert(id, Session { plan: p, state, reason: reason.clone() });
+        let input_lengths = p.inputs.iter().map(|(name, r)| (name.clone(), p.constants[r.index].count)).collect();
+        self.sessions.insert(id, Session { plan: p, state, reason: reason.clone(), input_lengths });
         Ok(json!({"session": id, "backend": name, "reason": reason, "counters": {"upload_bytes": upload}}))
     }
     /// Run more iterations. Nothing is read back; GPU work is submitted and
@@ -721,11 +723,61 @@ impl Engine {
         let s = self.sessions.get_mut(&session).ok_or("unknown session")?;
         let r = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
         let d = pack(value, &r.ty)?;
-        match &mut s.state {
+        let count = d.count;
+        let result = match &mut s.state {
             State::Cpu(c) => cpu_write(&s.plan, c, input, d),
             State::Gpu(g) => {
                 check_write(&s.plan, input, &d)?;
                 self.gpu.as_ref().ok_or("GPU unavailable")?.write(g, &s.plan, input, &d)
+            }
+        }?;
+        s.input_lengths.insert(input.into(), count);
+        Ok(result)
+    }
+    /// Overwrite ordered, disjoint element ranges of an independent List input.
+    /// The current length and allocation are preserved. The entire batch is
+    /// validated before any payload words are published.
+    pub fn write_ranges(
+        &mut self,
+        session: u64,
+        input: &str,
+        ranges: &[(usize, Value)],
+    ) -> Result<Value> {
+        let s = self.sessions.get_mut(&session).ok_or("unknown session")?;
+        let reference = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
+        if reference.ty["kind"] != "list" || s.plan.feedback.contains_key(input) {
+            return Err("range writes require an independent List input".into());
+        }
+        let length = s.input_lengths[input];
+        let stride = width(&reference.ty["element"]);
+        let mut end = 0;
+        let mut packed = Vec::with_capacity(ranges.len());
+        for (start, value) in ranges {
+            if *start < end || *start > length {
+                return Err("range writes must be ordered, disjoint, and inside the current input".into());
+            }
+            let data = pack(value, &reference.ty)?;
+            if data.count > length - start {
+                return Err("range write exceeds the current input length".into());
+            }
+            end = start + data.count;
+            if !data.words.is_empty() {
+                packed.push((start * stride, data));
+            }
+        }
+        match &mut s.state {
+            State::Gpu(resident) => self.gpu.as_ref().ok_or("GPU unavailable")?
+                .write_ranges(resident, &s.plan, input, &packed),
+            State::Cpu(cpu) => {
+                if !packed.is_empty() {
+                    let current = cpu.inputs.get_mut(input).ok_or("unknown CPU pipeline input")?;
+                    let words = Arc::make_mut(&mut current.words);
+                    for (offset, data) in packed {
+                        words[offset..offset + data.words.len()].copy_from_slice(&data.words);
+                        current.finite &= data.finite;
+                    }
+                }
+                Ok(json!({"counters": {"upload_bytes": 0}}))
             }
         }
     }

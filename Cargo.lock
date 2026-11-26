@@ -65,19 +65,7 @@ dependencies = [
 [[package]]
 name = "ink-abi"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-abi?rev=3e1498a3291302b031605efc732d8f29ec74cbd0#3e1498a3291302b031605efc732d8f29ec74cbd0"
-dependencies = [
- "num-bigint",
- "num-traits",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "ink-abi"
-version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-abi?rev=6356464654b39341d1e442d61c64be1e3a720489#6356464654b39341d1e442d61c64be1e3a720489"
+source = "git+https://github.com/siliconjungle/ink-abi?rev=bc1aa1e31363395928856a6c26dd26d2522ac87a#bc1aa1e31363395928856a6c26dd26d2522ac87a"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -89,7 +77,7 @@ dependencies = [
 [[package]]
 name = "ink-core"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lang?rev=e9056193b9cf465bd92dd4bd349e082c0407f520#e9056193b9cf465bd92dd4bd349e082c0407f520"
+source = "git+https://github.com/siliconjungle/ink-lang?rev=f1931588e506562f327b26247f088f29c8bc91eb#f1931588e506562f327b26247f088f29c8bc91eb"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -101,9 +89,9 @@ dependencies = [
 [[package]]
 name = "ink-lowering-gpu"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=c15988b4dc87b6c87d7fade843144dfc61175da7#c15988b4dc87b6c87d7fade843144dfc61175da7"
+source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=15d59a3537a810464b0c9f4ad7921c84e1733474#15d59a3537a810464b0c9f4ad7921c84e1733474"
 dependencies = [
- "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=6356464654b39341d1e442d61c64be1e3a720489)",
+ "ink-abi",
  "ink-core",
  "ink-lowering-js",
  "ink-lowering-rust",
@@ -114,9 +102,9 @@ dependencies = [
 [[package]]
 name = "ink-lowering-js"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=bcdaeb966a92e9c645a2734280498af149c64e9b#bcdaeb966a92e9c645a2734280498af149c64e9b"
+source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=8ad65d0d5c6b9a05d57e1e084a14c2c5e6c3ff60#8ad65d0d5c6b9a05d57e1e084a14c2c5e6c3ff60"
 dependencies = [
- "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=6356464654b39341d1e442d61c64be1e3a720489)",
+ "ink-abi",
  "ink-core",
  "serde_json",
  "sha2",
@@ -125,9 +113,9 @@ dependencies = [
 [[package]]
 name = "ink-lowering-rust"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=4f4d9d5a6eb16a69270273728d229e759ed1348f#4f4d9d5a6eb16a69270273728d229e759ed1348f"
+source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=9311a669056913f003a07cfe4ca2c5ccb9798a0d#9311a669056913f003a07cfe4ca2c5ccb9798a0d"
 dependencies = [
- "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=6356464654b39341d1e442d61c64be1e3a720489)",
+ "ink-abi",
  "ink-core",
  "ink-native-support",
  "num-bigint",
@@ -139,9 +127,9 @@ dependencies = [
 [[package]]
 name = "ink-lowering-wasm"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-wasm?rev=7e6fb5b5f655a8f5f314579215a37c0a0f5a6192#7e6fb5b5f655a8f5f314579215a37c0a0f5a6192"
+source = "git+https://github.com/siliconjungle/ink-lowering-wasm?rev=2b466efbc0afc5b35ade3ed58d0a4922373ac4af#2b466efbc0afc5b35ade3ed58d0a4922373ac4af"
 dependencies = [
- "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=6356464654b39341d1e442d61c64be1e3a720489)",
+ "ink-abi",
  "ink-core",
  "ink-lowering-rust",
 ]
@@ -149,13 +137,13 @@ dependencies = [
 [[package]]
 name = "ink-native-support"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-native-support?rev=8a87387f9431691eec49439d4a01a9c7eab30bc7#8a87387f9431691eec49439d4a01a9c7eab30bc7"
+source = "git+https://github.com/siliconjungle/ink-native-support?rev=ec8604d9b088fab35c3db0c330d506f4d299eb58#ec8604d9b088fab35c3db0c330d506f4d299eb58"
 
 [[package]]
 name = "ink-runtime"
 version = "0.1.0"
 dependencies = [
- "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=3e1498a3291302b031605efc732d8f29ec74cbd0)",
+ "ink-abi",
  "ink-core",
  "ink-lowering-gpu",
  "ink-lowering-js",
