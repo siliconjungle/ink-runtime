@@ -189,7 +189,7 @@ function compilePlan(plan, functions, native = false, literal = false) {
 }
 export async function loadInk(
   base,
-  { gpu = true, device = null, backend: defaultBackend = "auto", expectedCalls=32, policy="adaptive", staticBackend="cpu", costProfile=null, placementProfile=null, targetKey="", parallelism=0, workerTimeoutMs=30000 } = {},
+  { gpu = true, device = null, backend: defaultBackend = "auto", expectedCalls=32, policy="adaptive", staticBackend="cpu", costProfile=null, placementProfile=null, targetKey="", parallelism=0, workerTimeoutMs=30000, parallelU64Merge=false } = {},
   lifetime=null,
 ) {
   const costObjective=lifetime===ENGINE_LIFETIME?'engine':'session';
@@ -199,6 +199,7 @@ export async function loadInk(
   const freezeMetadata=value=>{if(value&&typeof value==='object'){Object.values(value).forEach(freezeMetadata);Object.freeze(value);}return value};
   freezeMetadata(manifest);
   if (manifest.schema !== 2) fail("expected schema 2 compute bundle");
+  if(typeof parallelU64Merge!=='boolean')fail('parallelU64Merge must be a boolean');
   if(!Number.isInteger(parallelism)||parallelism<0||parallelism>16)fail('parallelism must be 0..16');
   if(!Number.isInteger(workerTimeoutMs)||workerTimeoutMs<1||workerTimeoutMs>60000)fail('worker timeout must be 1..60000 ms');
   let cpu=null,cpuStartup=0, wasmBytes=null;
@@ -241,7 +242,7 @@ export async function loadInk(
     try{workers=createWorkerPool(root,parallelism,{timeoutMs:workerTimeoutMs});}catch{return null}
     return workers;
   }
-  const adapter=createDevice({root, enabled:gpu, device, onLost:()=>{if(closed)return;gpuFailed=true;selector.clear();placement?.selector.clear()},fail,width,unpack,numericDestination,MAX_BYTES});
+  const adapter=createDevice({root, enabled:gpu, device, onLost:()=>{if(closed)return;gpuFailed=true;selector.clear();placement?.selector.clear()},fail,width,unpack,numericDestination,MAX_BYTES,parallelU64Merge});
   function ensurePacked(p) {
     for(const c of p.constants)if(!c.words)c.words=pack(c.javascript,c.type).words;
     return p;
@@ -646,6 +647,15 @@ export async function loadInk(
           if(!Number.isInteger(iterations)||iterations<1||iterations>MAX_ITERATIONS||iterations*dispatchCount(p)>MAX_DISPATCHES)fail('session step iteration limit');
           if(state.cpu){cpuStep(p,state.cpu,iterations);return {iteration:state.cpu.iteration,backend:'cpu',counters:{dispatches:0}};}
           const {iteration,...counters}=await adapter.advance(state.gpu,p,iterations);
+          return {iteration,backend:'gpu',counters};
+        }),
+        // Append draw or copy commands to one feedback-free GPU iteration.
+        // The callback is synchronous and Ink finishes and submits the encoder.
+        stepAndEncode:encode=>serial(async()=>{
+          guard();
+          if(!state.gpu)fail('cannot co-encode a render pass with CPU execution');
+          if(typeof encode!=='function')fail('expected a render encoder callback');
+          const {iteration,...counters}=await adapter.advance(state.gpu,p,1,encode);
           return {iteration,backend:'gpu',counters};
         }),
         // {outputs:[ids]} | {step,length:true} | {step,slice:[start,count]} |

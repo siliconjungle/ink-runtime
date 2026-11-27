@@ -797,6 +797,22 @@ impl Engine {
     /// Run more iterations. Nothing is read back; GPU work is submitted and
     /// may still be executing when this returns (see `finish`).
     pub fn step(&mut self, session: u64, iterations: u64) -> Result<Value> {
+        self.step_inner(session, iterations, None)
+    }
+
+    /// Encode a render pass after one iteration of a feedback-free resident
+    /// GPU graph. The graph's output buffers can be bound to the render pass,
+    /// with compute, copies, and rendering queued together by Ink.
+    pub fn step_and_encode(
+        &mut self, session: u64, mut encode: impl FnMut(&mut wgpu::CommandEncoder),
+    ) -> Result<Value> {
+        self.step_inner(session, 1, Some(&mut encode))
+    }
+
+    fn step_inner(
+        &mut self, session: u64, iterations: u64,
+        encode: Option<&mut dyn FnMut(&mut wgpu::CommandEncoder)>,
+    ) -> Result<Value> {
         if iterations == 0 || iterations as usize > MAX_ITERATIONS {
             return Err("session step iteration limit".into());
         }
@@ -806,12 +822,15 @@ impl Engine {
         }
         match &mut s.state {
             State::Cpu(c) => {
+                if encode.is_some() {
+                    return Err("cannot co-encode a render pass with CPU execution".into());
+                }
                 cpu_step(&s.plan, c, iterations)?;
                 Ok(json!({"iteration": c.iteration, "backend": "cpu", "counters": {"dispatches": 0}}))
             }
             State::Gpu(r) => {
                 let gpu = self.gpu.as_ref().ok_or("GPU unavailable")?;
-                let mut v = gpu.advance(r, &s.plan, iterations)?;
+                let mut v = gpu.advance(r, &s.plan, iterations, encode)?;
                 let iteration = v["iteration"].clone();
                 v.as_object_mut().unwrap().remove("iteration");
                 Ok(json!({"iteration": iteration, "backend": "gpu", "counters": v}))
