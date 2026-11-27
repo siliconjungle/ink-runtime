@@ -89,7 +89,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-gpu"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=7c7374609de013949744cee1a0a053ff13b47b22#7c7374609de013949744cee1a0a053ff13b47b22"
+source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=283aa3a85b0d216aa5fe00dbf9616df155d81490#283aa3a85b0d216aa5fe00dbf9616df155d81490"
 dependencies = [
  "ink-abi",
  "ink-core",

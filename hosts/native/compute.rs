@@ -43,6 +43,7 @@ struct Plan {
     steps: Vec<Step>,
     outputs: Vec<usize>,
     feedback: BTreeMap<String, usize>,
+    retained_steps: u64,
     iterations: usize,
     reason: Option<String>,
     bytes: usize,
@@ -254,6 +255,21 @@ fn compile(v: &Value, m: &Value) -> Result<Plan> {
     } else {
         0
     };
+    let mut retained_steps = 0;
+    if let Some(retained) = v.get("retained_steps") {
+        for id in retained.as_array().ok_or("retained_steps must be an array")? {
+            let index = ids.get(id.as_str().ok_or("invalid retained step")?)
+                .ok_or("unknown retained step")?;
+            let bit = 1u64 << *index;
+            if retained_steps & bit != 0 {
+                return Err("duplicate retained step".into());
+            }
+            retained_steps |= bit;
+        }
+        if retained_steps != 0 && !feedback.is_empty() {
+            return Err("retained steps require a feedback-free pipeline".into());
+        }
+    }
     let bytes = feedback_bytes
         + constants
             .iter()
@@ -281,6 +297,7 @@ fn compile(v: &Value, m: &Value) -> Result<Plan> {
         steps,
         outputs,
         feedback,
+        retained_steps,
         iterations,
         reason,
         bytes,
