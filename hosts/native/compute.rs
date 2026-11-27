@@ -555,6 +555,91 @@ struct Session {
     reason: Value,
     input_lengths: BTreeMap<String, usize>,
     retained_writes: BTreeMap<String, Data>,
+    identity: Arc<()>,
+}
+
+/// A checked native packing layout for one input of an open session.
+pub struct PackedInput {
+    session: u64,
+    identity: Arc<()>,
+    input: String,
+    list: bool,
+    stride: usize,
+    checked_lanes: Vec<(usize, CheckedLane)>,
+}
+
+#[derive(Clone, Copy)]
+enum CheckedLane { Bool, F32, F64 }
+
+impl PackedInput {
+    fn data(&self, words: Vec<u32>) -> Result<Data> {
+        if words.len() > MAX_BYTES / 4 {
+            return Err("input exceeds 256 MiB budget".into());
+        }
+        if words.len() % self.stride != 0 || (!self.list && words.len() != self.stride) {
+            return Err("packed word count does not match the input layout".into());
+        }
+        let mut finite = true;
+        if !self.checked_lanes.is_empty() {
+            for row in words.chunks_exact(self.stride) {
+                for &(index, lane) in &self.checked_lanes {
+                    match lane {
+                        CheckedLane::Bool if row[index] > 1 => return Err("invalid packed Bool".into()),
+                        CheckedLane::Bool => {}
+                        CheckedLane::F32 => finite &= f32::from_bits(row[index]).is_finite(),
+                        CheckedLane::F64 => {
+                            let bits = u64::from(row[index]) | (u64::from(row[index + 1]) << 32);
+                            finite &= f64::from_bits(bits).is_finite();
+                        }
+                    }
+                }
+            }
+        }
+        let count = words.len() / self.stride;
+        Ok(Data { words: Arc::new(words), count, finite })
+    }
+}
+
+// Record names are local to a compiler build. Their ordered named fields,
+// vector extents and scalar types determine the transport layout.
+fn packed_layout_matches(expected: &Value, actual: &Value) -> bool {
+    if expected["kind"] != actual["kind"] { return false; }
+    match actual["kind"].as_str() {
+        Some("list") => packed_layout_matches(&expected["element"], &actual["element"]),
+        Some("vector") => expected["size"] == actual["size"] &&
+            packed_layout_matches(&expected["element"], &actual["element"]),
+        Some("record") => {
+            let Some(expected) = expected["fields"].as_array() else { return false };
+            let actual = actual["fields"].as_array().expect("compiled field layout");
+            expected.len() == actual.len() && expected.iter().zip(actual).all(|(a, b)|
+                a["name"] == b["name"] && packed_layout_matches(&a["type"], &b["type"]))
+        }
+        Some("bool" | "f32" | "f64" | "u32" | "i32" | "u64") => true,
+        _ => false,
+    }
+}
+
+fn packed_lanes(ty: &Value, offset: &mut usize, lanes: &mut Vec<(usize, CheckedLane)>) {
+    match ty["kind"].as_str().expect("compiled input layout") {
+        "list" => packed_lanes(&ty["element"], offset, lanes),
+        "vector" => for _ in 0..ty["size"].as_u64().expect("compiled vector layout") {
+            packed_lanes(&ty["element"], offset, lanes);
+        },
+        "record" => for field in ty["fields"].as_array().expect("compiled field layout") {
+            packed_lanes(&field["type"], offset, lanes);
+        },
+        kind => {
+            if let Some(lane) = match kind {
+                "bool" => Some(CheckedLane::Bool),
+                "f32" => Some(CheckedLane::F32),
+                "f64" => Some(CheckedLane::F64),
+                _ => None,
+            } {
+                lanes.push((*offset, lane));
+            }
+            *offset += if matches!(kind, "f64" | "u64") { 2 } else { 1 };
+        }
+    }
 }
 pub struct Engine {
     manifest: Value,
@@ -680,7 +765,7 @@ impl Engine {
         self.next_session += 1;
         let input_lengths = p.inputs.iter().map(|(name, r)| (name.clone(), p.constants[r.index].count)).collect();
         self.sessions.insert(id, Session { plan: p, state, reason: reason.clone(), input_lengths,
-            retained_writes: BTreeMap::new() });
+            retained_writes: BTreeMap::new(), identity: Arc::new(()) });
         Ok(json!({"session": id, "backend": name, "reason": reason, "counters": {"upload_bytes": upload}}))
     }
     /// Run more iterations. Nothing is read back; GPU work is submitted and
@@ -733,13 +818,43 @@ impl Engine {
         let s = self.sessions.get_mut(&session).ok_or("unknown session")?;
         let r = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
         let d = pack(value, &r.ty)?;
+        Self::write_data(self.gpu.as_ref(), s, input, d)
+    }
+
+    /// Bind a Rust-side packing layout to a session input. Record field names
+    /// and order are checked before the handle can be used to write words.
+    pub fn packed_input(&self, session: u64, input: &str, layout: &Value) -> Result<PackedInput> {
+        let s = self.sessions.get(&session).ok_or("unknown session")?;
+        let r = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
+        if !packed_layout_matches(layout, &r.ty) {
+            return Err(format!("packed layout does not match input {input}"));
+        }
+        let mut checked_lanes = Vec::new();
+        packed_lanes(&r.ty, &mut 0, &mut checked_lanes);
+        Ok(PackedInput {
+            session, identity: s.identity.clone(), input: input.into(), list: r.ty["kind"] == "list",
+            stride: width(&r.ty), checked_lanes,
+        })
+    }
+
+    fn packed_session<'a>(sessions: &'a mut BTreeMap<u64, Session>, input: &PackedInput) -> Result<&'a mut Session> {
+        sessions.get_mut(&input.session).filter(|s| Arc::ptr_eq(&s.identity, &input.identity))
+            .ok_or("packed input belongs to a different or closed session".into())
+    }
+
+    pub fn write_packed(&mut self, input: &PackedInput, words: Vec<u32>) -> Result<Value> {
+        let s = Self::packed_session(&mut self.sessions, input)?;
+        Self::write_data(self.gpu.as_ref(), s, &input.input, input.data(words)?)
+    }
+
+    fn write_data(gpu: Option<&Gpu>, s: &mut Session, input: &str, d: Data) -> Result<Value> {
         let count = d.count;
         s.retained_writes.remove(input);
         let result = match &mut s.state {
             State::Cpu(c) => cpu_write(&s.plan, c, input, d),
             State::Gpu(g) => {
                 check_write(&s.plan, input, &d)?;
-                self.gpu.as_ref().ok_or("GPU unavailable")?.write(g, &s.plan, input, &d)
+                gpu.ok_or("GPU unavailable")?.write(g, &s.plan, input, &d)
             }
         }?;
         s.input_lengths.insert(input.into(), count);
@@ -754,12 +869,26 @@ impl Engine {
             return Err("change-tracked writes require an independent List input".into());
         }
         let next = pack(value, &reference.ty)?;
+        Self::write_changed_data(self.gpu.as_ref(), s, input, next)
+    }
+
+    /// Changed-span write using the same packed-bit comparison as `write_changed`.
+    pub fn write_changed_packed(&mut self, input: &PackedInput, words: Vec<u32>) -> Result<Value> {
+        let s = Self::packed_session(&mut self.sessions, input)?;
+        Self::write_changed_data(self.gpu.as_ref(), s, &input.input, input.data(words)?)
+    }
+
+    fn write_changed_data(gpu: Option<&Gpu>, s: &mut Session, input: &str, next: Data) -> Result<Value> {
+        let reference = &s.plan.inputs[input];
+        if reference.ty["kind"] != "list" || s.plan.feedback.contains_key(input) {
+            return Err("change-tracked writes require an independent List input".into());
+        }
         check_write(&s.plan, input, &next)?;
         let count = next.count;
         let result = match &mut s.state {
             State::Cpu(cpu) => cpu_write(&s.plan, cpu, input, next)?,
             State::Gpu(resident) => {
-                let device = self.gpu.as_ref().ok_or("GPU unavailable")?;
+                let device = gpu.ok_or("GPU unavailable")?;
                 let previous = s.retained_writes.remove(input);
                 let written = if let Some(previous) = previous.filter(|value| value.count == count) {
                     let stride = width(&reference.ty["element"]);
@@ -792,6 +921,24 @@ impl Engine {
         ranges: &[(usize, Value)],
     ) -> Result<Value> {
         let s = self.sessions.get_mut(&session).ok_or("unknown session")?;
+        Self::write_ranges_data(self.gpu.as_ref(), s, input, ranges.len(),
+            ranges.iter().map(|(start, value)| (*start, value)), pack)
+    }
+
+    /// Atomically validate a batch of disjoint element ranges before publishing any writes.
+    pub fn write_ranges_packed(
+        &mut self, input: &PackedInput, ranges: Vec<(usize, Vec<u32>)>,
+    ) -> Result<Value> {
+        let s = Self::packed_session(&mut self.sessions, input)?;
+        Self::write_ranges_data(self.gpu.as_ref(), s, &input.input, ranges.len(),
+            ranges.into_iter(), |words, _| input.data(words))
+    }
+
+    fn write_ranges_data<T>(
+        gpu: Option<&Gpu>, s: &mut Session, input: &str, len: usize,
+        ranges: impl Iterator<Item = (usize, T)>,
+        encode: impl Fn(T, &Value) -> Result<Data>,
+    ) -> Result<Value> {
         let reference = s.plan.inputs.get(input).ok_or("unknown pipeline input")?;
         if reference.ty["kind"] != "list" || s.plan.feedback.contains_key(input) {
             return Err("range writes require an independent List input".into());
@@ -799,12 +946,12 @@ impl Engine {
         let length = s.input_lengths[input];
         let stride = width(&reference.ty["element"]);
         let mut end = 0;
-        let mut packed = Vec::with_capacity(ranges.len());
+        let mut packed = Vec::with_capacity(len);
         for (start, value) in ranges {
-            if *start < end || *start > length {
+            if start < end || start > length {
                 return Err("range writes must be ordered, disjoint, and inside the current input".into());
             }
-            let data = pack(value, &reference.ty)?;
+            let data = encode(value, &reference.ty)?;
             if data.count > length - start {
                 return Err("range write exceeds the current input length".into());
             }
@@ -817,7 +964,7 @@ impl Engine {
             s.retained_writes.remove(input);
         }
         match &mut s.state {
-            State::Gpu(resident) => self.gpu.as_ref().ok_or("GPU unavailable")?
+            State::Gpu(resident) => gpu.ok_or("GPU unavailable")?
                 .write_ranges(resident, &s.plan, input, &packed),
             State::Cpu(cpu) => {
                 if !packed.is_empty() {
