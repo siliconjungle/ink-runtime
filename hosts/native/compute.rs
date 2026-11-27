@@ -676,6 +676,15 @@ impl Engine {
     pub fn device(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
         self.gpu.as_ref().map(Gpu::handles)
     }
+    /// Select the alternate exact GPU sort for `List<u64>`. Intended for
+    /// native hosts that have measured a benefit on their workload and device.
+    pub fn prefer_parallel_u64_merge(&mut self) -> Result<()> {
+        if !self.sessions.is_empty() {
+            return Err("choose the GPU sort before opening resident sessions".into());
+        }
+        self.gpu_ready()?.merge_sort_u64 = true;
+        Ok(())
+    }
     /// Execute a compiled list function into caller-owned packed storage.
     ///
     /// # Safety
