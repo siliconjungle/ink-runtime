@@ -1,6 +1,7 @@
 //! Complete module assembly. Each eligible acyclic pure closure can use the
 //! packed GPU adapter; values and effects outside that ABI use complete hosts.
 use ink_core::{core::CheckedModule, syntax::*, LangResult};
+use ink_lowering_rust::state_native::{self, TableStorage};
 use serde_json::json;
 use std::{fs, path::Path};
 fn closure(p: &Program, name: &str) -> LangResult<CheckedModule> {
@@ -59,14 +60,15 @@ fn emit_checked(
 ) -> LangResult<()> {
     let p = module.program();
     fs::create_dir_all(dir.join("native/src")).map_err(|e| e.to_string())?;
-    let js = if let Some(plan)=plan {
-        super::emit_rust_program(&ink_lowering_rust::state_native::emit_planned(plan)?,&dir.join("cpu"))?;
+    let cpu = dir.join("cpu");
+    let js = if let Some(plan) = plan {
+        super::emit_rust_project(&state_native::project_planned(plan)?, &cpu)?;
         ink_lowering_js::lower_planned(plan)?
     } else if let Some(selected) = selected {
-        super::emit_rust_program(&ink_lowering_rust::state_native::emit_selected(selected)?, &dir.join("cpu"))?;
+        super::emit_rust_project(&state_native::project_selected(selected, TableStorage::Ordered)?, &cpu)?;
         ink_lowering_js::lower_selected(selected)?
     } else {
-        super::emit_rust_program(&ink_lowering_rust::state_native::emit(module.program())?, &dir.join("cpu"))?;
+        super::emit_rust_project(&state_native::project_checked(module, TableStorage::Ordered)?, &cpu)?;
         ink_lowering_js::lower(module)?
     };
     super::put(dir, "program.mjs", js.javascript)?;

@@ -318,8 +318,22 @@ const NATIVE_STATE_CLI: &str = include_str!("../hosts/native/state-cli.rs");
 pub const STATE_RUNNER: &str = include_str!("../hosts/native/state-main.rs");
 pub const COMPLETE_STATE_RUNNER: &str = include_str!("../hosts/value-main.rs");
 
-/// Assemble caller-supplied literal Rust emission without coupling the runtime
-/// package to the Rust emitter. The distribution owns that dependency.
+/// Assemble a checked Rust project with its ABI descriptions as Cargo inputs.
+pub fn emit_rust_project(project: &ink_lowering_rust::state_native::ProjectSource, dir: &Path) -> LangResult<()> {
+    emit_rust_contracts(project, dir)?;
+    emit_rust_program(&project.source, dir)
+}
+
+/// Write the contract files adjacent to the generated Rust source.
+pub fn emit_rust_contracts(project: &ink_lowering_rust::state_native::ProjectSource, dir: &Path) -> LangResult<()> {
+    fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
+    for (file, contract) in project.contracts() {
+        put(dir, &format!("src/{file}"), contract)?;
+    }
+    Ok(())
+}
+
+/// Assemble a complete project from caller-supplied literal Rust.
 pub fn emit_rust_program(code: &str, dir: &Path) -> LangResult<()> {
     remove_c_artifacts(dir)?;
     fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
