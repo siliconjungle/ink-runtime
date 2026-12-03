@@ -221,6 +221,7 @@ test('changed physical implementation cannot inherit ordinary, placement or resi
   await sessionContext(manifest,p,{iterations:32,readbacks:1},1,null,'engine'),
  ];
  const before=await contexts(m),after=await contexts(changed);
+ assert.notEqual(pipelineScope(m,p),pipelineScope({...m,shaders:{different:'code'}},p));
  const models=Object.fromEntries(before.filter((_,i)=>i!==1).map(c=>[c.scope,{boundary:c.boundary,domains:{},backends:{cpu:{intercept_ns:100,terms:{}},gpu:{intercept_ns:1,terms:{}}}}]));
  // Even a synthetic model keyed by the string "null" must not match null.
  models.null={boundary:'captured-owned',domains:{},backends:{cpu:{intercept_ns:100,terms:{}},gpu:{intercept_ns:1,terms:{}}}};

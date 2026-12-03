@@ -5,7 +5,7 @@ const width = t => t.kind === 'list' ? width(t.element) : t.kind === 'vector' ? 
 export function pipelineScope(manifest,p) {
   const gpu=manifest.gpu_implementation_sha256;
   if(typeof gpu!=='string'||!/^[0-9a-f]{64}$/.test(gpu))return null;
-  return JSON.stringify(['ink-pipeline-placement-v2',manifest.core_sha256,manifest.cpu_rust_sha256,manifest.javascript_sha256,gpu,manifest.runtime_host_sha256,manifest.pipeline_planner_sha256,
+  return JSON.stringify(['ink-pipeline-placement-v2',manifest.core_sha256,manifest.cpu_rust_sha256,manifest.javascript_sha256,manifest.shaders,gpu,manifest.runtime_host_sha256,manifest.pipeline_planner_sha256,
     p.constants.map(c=>c.type),p.steps.map(s=>[s.f.name,s.args.map(a=>a.input?['i',a.input]:[a.kind,a.index])]),
     p.outputs,[...p.feedback],p.iterations]);
 }
