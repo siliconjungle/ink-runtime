@@ -393,3 +393,25 @@ arithmetic, establish optimal placement, or demonstrate game frame performance.
 `tests/physical_identity.rs`, the physical-identity unit test, and the Node host
 suites cover actual scalar/packed assembly, metadata/code changes, stale-price
 rejection and native/browser tuple fields.
+
+
+## Explicit GPU compiler capacity
+
+`ComputeLimits` is re-exported from the GPU package. Source, checked-selection,
+plan and route emission have `*_with_limits` counterparts; module emission also
+propagates limits to every eligible pure device closure. Existing entry points
+use the default limits and preserve fused shader output. Invalid zero capacity
+rejects before assembly, including before complete-module fallback.
+
+`ComputeLimits { max_grouped_scalar_float_ops: Some(64) }` limits statically
+emitted scalar software-binary32 work per grouped graph node. It retains eager
+evaluation, lazy branch boundaries, raw-bit transport and fixed backend budgets.
+Unrepresentable staging keeps CPU fallback. More stages may add dispatch cost;
+this explicit control grants no automatic placement, rewrite or profitability
+authority. Changed graph/shader implementations already get distinct price
+identities. Comparable lifecycle evidence is still required for automatic choices.
+
+`tests/compute_limits.rs` exercises source/selection/plan emission, mixed-module
+fallback and both routing entry points. Default and explicit-none artifacts
+match byte for byte; bounded variants retain identical CPU/JavaScript code and
+source identities while changing graph shape and physical GPU price identity.

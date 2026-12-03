@@ -20,37 +20,58 @@ fn remove_c_artifacts(dir:&Path)->LangResult<()>{
 pub fn uses_packed_compute(p: &Program) -> bool {
     ink_lowering_gpu::compute::needed(p)
 }
-pub fn emit_selected(
-    selected: &ink_core::optimisation::CheckedSelection,
-    dir: &Path,
-) -> LangResult<()> {
-    match assemble(selected.module(), dir, None, None) {
+// Target-owned structural capacity, never an optimisation or cost-model proof.
+pub use ink_lowering_gpu::compute::ComputeLimits;
+pub fn emit_selected(selected: &ink_core::optimisation::CheckedSelection, dir: &Path) -> LangResult<()> {
+    emit_selected_with_limits(selected, dir, ComputeLimits::default())
+}
+pub fn emit_selected_with_limits(selected: &ink_core::optimisation::CheckedSelection, dir: &Path, limits: ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
+    match assemble(selected.module(), dir, None, None, limits) {
         Ok(()) => Ok(()),
-        Err(_) => module::emit_selected(selected, dir),
+        Err(_) => module::emit_selected_with_limits(selected, dir, limits),
     }
 }
 pub fn emit_gpu(p: &Program, dir: &Path) -> LangResult<()> {
+    emit_gpu_with_limits(p, dir, ComputeLimits::default())
+}
+pub fn emit_gpu_with_limits(p: &Program, dir: &Path, limits: ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
     let checked = core::CheckedModule::from_source(p.clone())?;
-    match assemble(&checked, dir, None, None) {
+    match assemble(&checked, dir, None, None, limits) {
         Ok(()) => Ok(()),
-        Err(_) => module::emit(&checked, dir),
+        Err(_) => module::emit_with_limits(&checked, dir, limits),
     }
 }
-pub fn emit_planned(plan:&ink_core::planning::CheckedPlan,dir:&Path)->LangResult<()> {
+pub fn emit_planned(plan: &ink_core::planning::CheckedPlan, dir: &Path) -> LangResult<()> {
+    emit_planned_with_limits(plan, dir, ComputeLimits::default())
+}
+pub fn emit_planned_with_limits(plan: &ink_core::planning::CheckedPlan, dir: &Path, limits: ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
     plan.require_record_elision_capability(false)?;
     plan.require_source_storage_capability(false,false)?;
-    match assemble(plan.module(),dir,None,plan.resources()){Ok(())=>Ok(()),Err(_)=>module::emit_planned(plan,dir)}
+    match assemble(plan.module(),dir,None,plan.resources(),limits) {
+        Ok(())=>Ok(()), Err(_)=>module::emit_planned_with_limits(plan,dir,limits)
+    }
 }
 pub fn emit_routed_planned(plan: &ink_core::planning::CheckedPlan, dir: &Path) -> LangResult<()> {
+    emit_routed_planned_with_limits(plan, dir, ComputeLimits::default())
+}
+pub fn emit_routed_planned_with_limits(plan: &ink_core::planning::CheckedPlan, dir: &Path, limits: ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
     plan.require_record_elision_capability(false)?;
     plan.require_source_storage_capability(false,false)?;
-    routed(plan.route().ok_or("resource emission requires a route")?, dir, plan.resources())
+    routed(plan.route().ok_or("resource emission requires a route")?, dir, plan.resources(), limits)
 }
 pub fn emit_routed(route: &ink_core::source_routing::CheckedRouting, dir: &Path) -> LangResult<()> {
-    routed(route, dir, None)
+    emit_routed_with_limits(route, dir, ComputeLimits::default())
+}
+pub fn emit_routed_with_limits(route: &ink_core::source_routing::CheckedRouting, dir: &Path, limits: ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
+    routed(route, dir, None, limits)
 }
 fn routed(route: &ink_core::source_routing::CheckedRouting, dir: &Path,
-    resources: Option<&ink_core::resources::CheckedResources>) -> LangResult<()> {
+    resources: Option<&ink_core::resources::CheckedResources>, limits: ComputeLimits) -> LangResult<()> {
     let component;
     let route=if route.module().pure_program().is_err() {
         component=route.pure_component()?;&component
@@ -59,22 +80,16 @@ fn routed(route: &ink_core::source_routing::CheckedRouting, dir: &Path,
         return Err("routed scalar ABI does not support packed compute plans".into());
     }
     for s in &route.package().stages {
-        if !matches!(
-            (s.backend.as_str(), s.domain.as_str()),
-            ("rust", "cpu") | ("gpu", "gpu")
-        ) {
+        if !matches!((s.backend.as_str(), s.domain.as_str()), ("rust", "cpu") | ("gpu", "gpu")) {
             return Err("mixed runtime supports rust/cpu and gpu/gpu placements".into());
         }
     }
-    assemble(route.module(), dir, Some(route), resources)
+    assemble(route.module(), dir, Some(route), resources, limits)
 }
-fn assemble(
-    checked: &core::CheckedModule,
-    dir: &Path,
+fn assemble(checked: &core::CheckedModule, dir: &Path,
     route: Option<&ink_core::source_routing::CheckedRouting>,
-    resources: Option<&ink_core::resources::CheckedResources>,
-) -> LangResult<()> {
-    assemble_entry(checked, dir, route, resources, None)
+    resources: Option<&ink_core::resources::CheckedResources>, limits: ComputeLimits) -> LangResult<()> {
+    assemble_entry(checked, dir, route, resources, None, limits)
 }
 // Mixed modules retain the complete host interface. Their individual device
 // parts expose only the selected entry; helper-only types need no packed ABI.
@@ -82,20 +97,20 @@ fn assemble_entry(
     checked: &core::CheckedModule, dir: &Path,
     route: Option<&ink_core::source_routing::CheckedRouting>,
     resources: Option<&ink_core::resources::CheckedResources>,
-    entry: Option<&str>,
+    entry: Option<&str>, limits: ComputeLimits,
 ) -> LangResult<()> {
     remove_c_artifacts(dir)?;
     let p = checked.pure_program()?;
     let compute = entry.is_some() || uses_packed_compute(p);
     let mut emitted = if let Some(entry)=entry {
-        let emission=ink_lowering_gpu::compute::lower_entry(checked, entry)?;
+        let emission=ink_lowering_gpu::compute::lower_entry_with_limits(checked, entry, limits)?;
         let function=emission.manifest["functions"].as_array().and_then(|fs|fs.first())
             .ok_or("missing selected device entry")?;
         if !function["shader"].is_string() && !function["graph"].is_object() {
             return Err(function["fallback_reason"].as_str().unwrap_or("CPU-only function").to_owned());
         }
         emission
-    } else { ink_lowering_gpu::gpu::lower(checked)? };
+    } else { ink_lowering_gpu::gpu::lower_with_limits(checked, limits)? };
     // Bind the complete target manifest (graphs, layouts, schedules, limits) and
     // actual shader bytes before host/CPU metadata is added. This is a price
     // identity only; it grants no correctness or profitability authority.

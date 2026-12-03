@@ -38,25 +38,34 @@ fn gpu_entry_eligible(entry: &serde_json::Value) -> bool {
 }
 
 pub fn emit(module: &CheckedModule, dir: &Path) -> LangResult<()> {
-    emit_checked(module, None,None, dir)
+    emit_with_limits(module, dir, super::ComputeLimits::default())
 }
-pub fn emit_selected(
-    selected: &ink_core::optimisation::CheckedSelection,
-    dir: &Path,
-) -> LangResult<()> {
+pub fn emit_with_limits(module: &CheckedModule, dir: &Path, limits: super::ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
+    emit_checked(module, None, None, dir, limits)
+}
+pub fn emit_selected(selected: &ink_core::optimisation::CheckedSelection, dir: &Path) -> LangResult<()> {
+    emit_selected_with_limits(selected, dir, super::ComputeLimits::default())
+}
+pub fn emit_selected_with_limits(selected: &ink_core::optimisation::CheckedSelection, dir: &Path, limits: super::ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
     super::remove_c_artifacts(dir)?;
-    emit_checked(selected.module(), Some(selected),None, dir)
+    emit_checked(selected.module(), Some(selected), None, dir, limits)
 }
-pub fn emit_planned(plan:&ink_core::planning::CheckedPlan,dir:&Path)->LangResult<()> {
+pub fn emit_planned(plan: &ink_core::planning::CheckedPlan, dir: &Path) -> LangResult<()> {
+    emit_planned_with_limits(plan, dir, super::ComputeLimits::default())
+}
+pub fn emit_planned_with_limits(plan: &ink_core::planning::CheckedPlan, dir: &Path, limits: super::ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
     plan.require_record_elision_capability(false)?;
     plan.require_source_storage_capability(false,false)?;
-    emit_checked(plan.module(),None,Some(plan),dir)
+    emit_checked(plan.module(), None, Some(plan), dir, limits)
 }
 fn emit_checked(
     module: &CheckedModule,
     selected: Option<&ink_core::optimisation::CheckedSelection>,
     plan:Option<&ink_core::planning::CheckedPlan>,
-    dir: &Path,
+    dir: &Path, limits: super::ComputeLimits,
 ) -> LangResult<()> {
     let p = module.program();
     fs::create_dir_all(dir.join("native/src")).map_err(|e| e.to_string())?;
@@ -84,7 +93,7 @@ fn emit_checked(
     for (i, f) in p.functions.iter().enumerate() {
         let folder = format!("gpu/f{i}");
         let result = closure(p,&f.name).and_then(|sub|{
-            super::assemble_entry(&sub,&dir.join(&folder),None,None,Some(&f.name))?;
+            super::assemble_entry(&sub,&dir.join(&folder),None,None,Some(&f.name),limits)?;
             super::put(&dir.join(&folder),"core.json",sub.bytes()?)
         });
         let capability = match result {
