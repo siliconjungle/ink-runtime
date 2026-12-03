@@ -17,3 +17,15 @@ impl Backend {
         }
     }
 }
+
+// Keep this tuple identical to browser profileScope. Missing compiled physical
+// identity cannot match a measured profile; explicit backend selection remains.
+pub fn profile_scope(manifest: &serde_json::Value, entry: &str) -> serde_json::Value {
+    let gpu = match manifest["gpu_implementation_sha256"].as_str() {
+        Some(gpu) if gpu.len() == 64 && gpu.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => gpu,
+        _ => return serde_json::Value::Null,
+    };
+    serde_json::json!(["ink-complete-call-v3", manifest["core_sha256"],
+        manifest["cpu_rust_sha256"], manifest["javascript_sha256"],
+        manifest["runtime_host_sha256"], gpu, entry]).to_string().into()
+}

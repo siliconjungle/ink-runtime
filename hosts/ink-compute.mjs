@@ -503,7 +503,7 @@ export async function loadInk(
     let context=p.selectionContext;
     if(!context) {
       const ordinaryScope=profileScope(manifest,p.steps.map(s=>s.f.name).join('|'));
-      const scope=p.reusable?JSON.stringify(['ink-prepared-call-v1',ordinaryScope]):ordinaryScope;
+      const scope=p.reusable&&ordinaryScope!==null?JSON.stringify(['ink-prepared-call-v2',ordinaryScope]):ordinaryScope;
       const graphMode=p.steps.some(s=>s.f.graph_required);
       const features=await workloadFeatures({inputs:p.constants.map(c=>({list:c.type.kind==='list',count:c.count,bytes:c.byteLength??c.words.byteLength})),outputs:p.outputs.map(id=>p.steps[p.ids.get(id)].count??0),stages:p.steps.map(s=>({dispatches:dispatchCount({steps:[{...s,f:{...s.f,graph_required:graphMode}}]})})),iterations:p.iterations});
       context={scope,boundary:'captured-owned',features};

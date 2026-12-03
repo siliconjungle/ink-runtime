@@ -2,7 +2,11 @@
 import {selectionRequest} from './ink-selection.mjs';
 import {pipelineScope} from './pipeline-contract.mjs';
 export async function workloadFeatures(workload){return selectionRequest({operation:'features',workload});}
-export function profileScope(manifest,entry){return JSON.stringify(['ink-complete-call-v2',manifest.core_sha256,manifest.cpu_rust_sha256,manifest.javascript_sha256,manifest.runtime_host_sha256,entry]);}
+export function profileScope(manifest,entry){
+ const gpu=manifest.gpu_implementation_sha256;
+ if(typeof gpu!=='string'||!/^[0-9a-f]{64}$/.test(gpu))return null;
+ return JSON.stringify(['ink-complete-call-v3',manifest.core_sha256,manifest.cpu_rust_sha256,manifest.javascript_sha256,manifest.runtime_host_sha256,gpu,entry]);
+}
 export async function validateCostProfile(profile,targetKey){await selectionRequest({operation:'validate',profile,target_key:targetKey});return profile==null?null:structuredClone(profile);}
 // An explicit preparation owns one private snapshot and encoding. Opaque tokens
 // hold no device or execution state and cannot be forged by shape or name.
@@ -101,7 +105,9 @@ export async function sessionContext(manifest,p,workload,dispatches,preparation=
  // Distinct scope prevents ordinary-call/prepared-input profiles being reused.
  // Cold device/CPU initialization and missing shaders have different setup
  // costs. Unknown preparation state cannot match measured runtime contexts.
- const scope=JSON.stringify([objective==='engine'?'ink-resident-engine-v1':'ink-resident-session-v2',pipelineScope(manifest,{...p,iterations:1}),p.steps.map(s=>s.id),[...p.inputs].map(([name,r])=>[name,r.index]),workload.readbacks,preparation]);
+ const physical=pipelineScope(manifest,{...p,iterations:1});
+ if(physical===null)return {};
+ const scope=JSON.stringify([objective==='engine'?'ink-resident-engine-v1':'ink-resident-session-v2',physical,p.steps.map(s=>s.id),[...p.inputs].map(([name,r])=>[name,r.index]),workload.readbacks,preparation]);
  const features=await workloadFeatures({inputs:p.constants.map(c=>({list:c.type.kind==='list',count:c.count,bytes:c.words.byteLength})),outputs:p.outputs.map(id=>(p.steps[p.ids.get(id)].count??0)*workload.readbacks),stages:[{dispatches}],iterations:workload.iterations});
  return {scope,boundary:'captured-owned',features};
 }

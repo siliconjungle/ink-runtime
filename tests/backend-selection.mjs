@@ -5,8 +5,8 @@ const {createSelector,profileScope}=await import('../hosts/backend-selection.mjs
 const {prepareCostProfile,captureCostProfile}=await import('../hosts/backend-selection.mjs');
 const costProfile={schema:1,target_key:'test-device',models:{kernel:{boundary:'captured-owned',domains:{input_elements:[0,65536],input_bytes:[0,262144]},backends:{cpu:{intercept_ns:100,terms:{input_elements:10}},javascript:{intercept_ns:20,terms:{input_elements:20}},gpu:{intercept_ns:1000,terms:{input_elements:1}}}}}};
 test('whole-call prices bind changed runtime transport and the scope version',()=>{
- const manifest={core_sha256:'core',cpu_rust_sha256:'cpu',javascript_sha256:'js',runtime_host_sha256:'host'};
- assert.deepEqual(JSON.parse(profileScope(manifest,'entry')),['ink-complete-call-v2','core','cpu','js','host','entry']);
+ const manifest={core_sha256:'core',cpu_rust_sha256:'cpu',javascript_sha256:'js',runtime_host_sha256:'host',gpu_implementation_sha256:'a'.repeat(64)};
+ assert.deepEqual(JSON.parse(profileScope(manifest,'entry')),['ink-complete-call-v3','core','cpu','js','host','a'.repeat(64),'entry']);
  assert.notEqual(profileScope(manifest,'entry'),profileScope({...manifest,runtime_host_sha256:'changed'},'entry'));
 });
 test('prepared profiles capture before yielding and preserve shared decisions and target rejection',async()=>{
@@ -111,11 +111,11 @@ test('reused decisions preserve private ownership and recheck changed eligibilit
 });
 
 // Adaptive state uses the same native/Wasm decision boundary.
-import './adaptive-state.mjs';
-import './complete-session.mjs';
+await import('./adaptive-state.mjs');
+await import('./complete-session.mjs');
 
 const {sessionWorkload,sessionContext}=await import('../hosts/backend-selection.mjs');
-const sessionManifest={core_sha256:'core',cpu_rust_sha256:'cpu',javascript_sha256:'js',runtime_host_sha256:'host',shaders:['shader']};
+const sessionManifest={core_sha256:'core',cpu_rust_sha256:'cpu',javascript_sha256:'js',runtime_host_sha256:'host',gpu_implementation_sha256:'a'.repeat(64),shaders:['shader']};
 function sessionPlan(){
  const type={kind:'list',element:{kind:'u32'}};
  return {constants:[{type,count:100,words:new Uint32Array(100)}],inputs:new Map([['rows',{index:0}]]),
@@ -209,4 +209,37 @@ test('separate selectors reuse only complete immutable decision inputs',async()=
  const pending=createSelector({costProfile,targetKey:'test-device'}).choose(['cpu','gpu'],mutation);
  mutation.features.input_elements=1000;mutation.features.input_bytes=4000;
  assert.equal((await pending).backend,'cpu');
+});
+
+test('changed physical implementation cannot inherit ordinary, placement or resident prices',async()=>{
+ const {pipelineScope,segmentScope,segmentContext}=await import('../hosts/pipeline-contract.mjs');
+ const m=sessionManifest,p=sessionPlan(),changed={...m,gpu_implementation_sha256:'b'.repeat(64)};
+ const contexts=async manifest=>[
+  {scope:profileScope(manifest,'update'),boundary:'captured-owned',features:{}},
+  {scope:segmentScope(pipelineScope(manifest,p),0,1),boundary:'captured-segment',features:{}},
+  await sessionContext(manifest,p,{iterations:32,readbacks:1},1),
+  await sessionContext(manifest,p,{iterations:32,readbacks:1},1,null,'engine'),
+ ];
+ const before=await contexts(m),after=await contexts(changed);
+ const models=Object.fromEntries(before.filter((_,i)=>i!==1).map(c=>[c.scope,{boundary:c.boundary,domains:{},backends:{cpu:{intercept_ns:100,terms:{}},gpu:{intercept_ns:1,terms:{}}}}]));
+ // Even a synthetic model keyed by the string "null" must not match null.
+ models.null={boundary:'captured-owned',domains:{},backends:{cpu:{intercept_ns:100,terms:{}},gpu:{intercept_ns:1,terms:{}}}};
+ const selector=createSelector({targetKey:'device',costProfile:{schema:1,target_key:'device',models}});
+ for(let i=0;i<before.length;i++){
+  assert.notEqual(before[i].scope,after[i].scope);
+  if(i===1)continue; // Placement uses the independently pinned planner.
+  assert.equal((await selector.choose(['cpu','gpu'],before[i])).backend,'gpu');
+  assert.equal((await selector.choose(['cpu','gpu'],after[i])).backend,'cpu');
+ }
+ for(const gpu_implementation_sha256 of [undefined,null,'','x'.repeat(64),'A'.repeat(64),'a'.repeat(63)]){
+  const invalid={...m,gpu_implementation_sha256};
+  assert.equal(profileScope(invalid,'update'),null);
+  assert.equal(pipelineScope(invalid,p),null);
+  assert.equal(segmentScope(null,0,1),null);
+  assert.equal(segmentContext(null,p,0,1).known,false);
+  for(const c of (await contexts(invalid)).filter((_,i)=>i!==1))assert.equal((await selector.choose(['cpu','gpu'],c)).backend,'cpu');
+ }
+ const legacy=JSON.stringify(['ink-complete-call-v2','core','cpu','js','host','update']);
+ const old=createSelector({targetKey:'device',costProfile:{schema:1,target_key:'device',models:{[legacy]:models[before[0].scope]}}});
+ assert.equal((await old.choose(['cpu','gpu'],before[0])).backend,'cpu');
 });

@@ -366,3 +366,30 @@ Generated native GPU packages declare their own Cargo workspace. They can be
 built inside an unrelated workspace without requiring its author to change
 membership or exclusions. `tests/generated_workspace.rs` checks the actual
 generated package through locked Cargo metadata in that enclosing workspace.
+
+
+## Physical GPU measurement identity
+
+Every assembled scalar or packed GPU bundle records `gpu_implementation_sha256`.
+Compilation hashes the complete target-owned manifest and actual shader sources
+before adding CPU/JavaScript/host metadata. Graph edges, stage grouping, resource
+layouts, dispatch schedules and future physical fields therefore change the
+measurement identity even if executable source meaning remains identical.
+`runtime_host_sha256` also binds the selected scalar/packed browser and native
+hosts and devices.
+
+Whole-call scopes use `ink-complete-call-v3`; placement scopes use
+`ink-pipeline-placement-v2`. Prepared calls, resident sessions and complete-engine
+contexts inherit the physical identity through their separate scope boundaries.
+Native and browser whole-call tuples agree. Missing or malformed physical
+identities produce no comparable adaptive scope; explicit backend requests and
+static policy remain available. Earlier measured profiles are not migrated or
+relabelled. Collect new comparable offline lifecycle evidence before automatic
+selection can choose an alternative to the compiled CPU baseline.
+
+This hash is measurement identity, never equality, rewrite, applicability or
+profitability authority. It does not enable a staging policy, change shader
+arithmetic, establish optimal placement, or demonstrate game frame performance.
+`tests/physical_identity.rs`, the physical-identity unit test, and the Node host
+suites cover actual scalar/packed assembly, metadata/code changes, stale-price
+rejection and native/browser tuple fields.

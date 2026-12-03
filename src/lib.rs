@@ -3,6 +3,7 @@ use ink_core::{core, syntax::*, LangResult};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
+mod physical_identity;
 fn put(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
     fs::write(dir.join(name), bytes).map_err(|e| e.to_string())
 }
@@ -95,6 +96,10 @@ fn assemble_entry(
         }
         emission
     } else { ink_lowering_gpu::gpu::lower(checked)? };
+    // Bind the complete target manifest (graphs, layouts, schedules, limits) and
+    // actual shader bytes before host/CPU metadata is added. This is a price
+    // identity only; it grants no correctness or profitability authority.
+    emitted.manifest["gpu_implementation_sha256"] = json!(physical_identity::gpu_identity(&emitted.manifest, &emitted.shaders));
     let cpu = if let Some(entry)=entry {
         ink_lowering_rust::packed::lower_entry(checked, true, entry)?
     } else { ink_lowering_rust::packed::lower(checked, compute)? };
@@ -104,9 +109,9 @@ fn assemble_entry(
         "{:x}",
         Sha256::digest(javascript.javascript.as_bytes())
     ));
-    if compute {
+    {
         let hosts = json!([
-            ["ink-gpu.mjs", include_str!("../hosts/ink-compute.mjs")],
+            ["ink-gpu.mjs", if compute { include_str!("../hosts/ink-compute.mjs") } else { include_str!("../hosts/ink-gpu.mjs") }],
             ["complete-session.mjs", include_str!("../hosts/complete-session.mjs")],
             ["pipeline-contract.mjs", include_str!("../hosts/pipeline-contract.mjs")],
             ["backend-selection.mjs", include_str!("../hosts/backend-selection.mjs")],
@@ -116,9 +121,14 @@ fn assemble_entry(
             ["ink-selection.wasm.sha256", &format!("{:x}", Sha256::digest(ink_abi::SELECTION_WASM))],
             ["pipeline-workers.mjs", include_str!("../hosts/pipeline-workers.mjs")],
             ["pipeline-worker.mjs", include_str!("../hosts/pipeline-worker.mjs")],
-            ["ink-device.mjs", ink_lowering_gpu::COMPUTE_DEVICE_JS]
+            ["ink-device.mjs", if compute { ink_lowering_gpu::COMPUTE_DEVICE_JS } else { ink_lowering_gpu::SCALAR_DEVICE_JS }],
+            ["native/lib.rs", if compute { include_str!("../hosts/native/compute.rs") } else { include_str!("../hosts/native/scalar.rs") }],
+            ["native/backend.rs", include_str!("../hosts/native/backend.rs")],
+            ["native/device.rs", if compute { ink_lowering_gpu::COMPUTE_DEVICE_RS } else { ink_lowering_gpu::SCALAR_DEVICE_RS }]
         ]);
         emitted.manifest["runtime_host_sha256"] = json!(format!("{:x}", Sha256::digest(hosts.to_string().as_bytes())));
+    }
+    if compute {
         emitted.manifest["destination_abi"] = json!({
             "name":"ink-packed-into-v1", "symbol":"ink_compute_into",
             "count":"words32", "ownership":"caller-owned",

@@ -37,7 +37,7 @@ async function fixture(run,options={}) {
   assert.ok([0,4,6,7,9].includes(index),'mock CPU handles increment and flat identities');const words=index===0?xs.map(x=>(x+1)>>>0):xs,out=exports.ink_alloc(words.length,4);new Uint32Array(memory.buffer,out,words.length).set(words);view.setUint32(hp,out,true);view.setUint32(hc,words.length,true);
  }};
  const manifestFunctions=options.gpu?functions.map(f=>f.name==='increment'?{...f,shader:'mock.wgsl',lengths:[0]}:f):functions;
- globalThis.fetch=async url=>String(url).endsWith('manifest.json')?{json:async()=>({schema:2,core_sha256:'fixture',functions:manifestFunctions})}:{arrayBuffer:async()=>new ArrayBuffer(0)};
+ globalThis.fetch=async url=>String(url).endsWith('manifest.json')?{json:async()=>({schema:2,core_sha256:'fixture',gpu_implementation_sha256:options.gpuImplementationSha256===undefined?'a'.repeat(64):options.gpuImplementationSha256,functions:manifestFunctions})}:{arrayBuffer:async()=>new ArrayBuffer(0)};
  WebAssembly.instantiate=async(...args)=>{if(args[0]?.byteLength)return oldInstantiate(...args);wasmLoads++;return {instance:{exports}}};
  try {
   const {loadInk}=await import(pathToFileURL(join(dir,'ink-compute.mjs')));
@@ -117,7 +117,7 @@ test('scalar host binds native JS and lazily retains its Wasm fallback',async()=
 });
 
 test('saved adaptive JS selection performs exactly one call and never loads Wasm',async()=>{
- const scope=JSON.stringify(['ink-complete-call-v2','fixture',null,null,null,'increment']);
+ const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),'increment']);
  const profile={schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},javascript:{intercept_ns:10,terms:{}}}}}};
  await fixture(async(runtime,cpuCalls,wasmLoads)=>{
   for(let i=0;i<40;i++)assert.deepEqual((await runtime.call('increment',[new Uint32Array([4294967295,3])])).value,[0,4]);
@@ -142,7 +142,7 @@ test('prepared GPU output selection captures caller plan before queued preparati
 });
 
 test('adaptive JS reuses its private U32 capture and retains packed-host owned Array outputs',async()=>{
- const scope=JSON.stringify(['ink-complete-call-v2','fixture',null,null,null,'identity']);
+ const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),'identity']);
  const profile={schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},javascript:{intercept_ns:10,terms:{}}}}}};
  await fixture(async(runtime,cpuCalls,wasmLoads)=>{
   const xs=Uint32Array.of(0,4294967295);const pending=runtime.call('identity',[xs]);xs.fill(99);
@@ -154,7 +154,7 @@ test('adaptive JS reuses its private U32 capture and retains packed-host owned A
 });
 
 const savedProfile=(name,backend='javascript')=>{
- const scope=JSON.stringify(['ink-complete-call-v2','fixture',null,null,null,name]);
+ const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),name]);
  return {schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},[backend]:{intercept_ns:10,terms:{}}}}}};
 };
 test('adaptive native float capture precedes the queue and JS never packs transport',async()=>fixture(async(runtime,cpuCalls,wasmLoads,packCalls)=>{
@@ -239,3 +239,15 @@ test('single-field step records remain values in ordinary and prepared calls',as
  for(const backend of ['javascript','cpu','auto'])assert.equal((await captured.run({backend})).value,9);
  await captured.close();
 },{backend:'auto',targetKey:'test',costProfile:savedProfile('stepRecord')}));
+
+
+test('missing physical identity cannot acquire a prepared-call measurement key',async()=>{
+ const scope=JSON.stringify(['ink-prepared-call-v2',null]);
+ const costProfile={schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{},backends:{cpu:{intercept_ns:100,terms:{}},javascript:{intercept_ns:1,terms:{}}}}}};
+ await fixture(async runtime=>{
+  const prepared=runtime.prepareCall('floatIdentity',[[1.25,-0]]);
+  const result=await prepared.run();assert.equal(result.backend,'cpu');assert.deepEqual(result.value,[1.25,-0]);
+  assert.deepEqual((await prepared.run({backend:'javascript'})).value,[1.25,-0]);
+  await prepared.close();
+ },{backend:'auto',targetKey:'test',costProfile,gpuImplementationSha256:null});
+});
