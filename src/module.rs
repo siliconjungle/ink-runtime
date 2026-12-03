@@ -132,6 +132,9 @@ fn emit_checked(
         .find(|line| line.starts_with("ink-abi ="))
         .ok_or("missing shared native ABI dependency")?;
     super::put(dir,"native/Cargo.toml","[package]\nname=\"ink-module-program\"\nversion=\"0.1.0\"\nedition=\"2021\"\nautolib=false\n[dependencies]\nnum-bigint=\"=0.4.8\"\nsha2=\"=0.10.9\"\ncompiled-state={path=\"../cpu\"}\nwgpu=\"=30.0.1\"\npollster=\"0.4\"\nserde_json={version=\"1\",features=[\"float_roundtrip\"]}\n[workspace]\n".replace("[dependencies]\n",&format!("[dependencies]\n{abi_dependency}\n")))?;
+    // Retain the pinned dependency graph for offline stateful host builds,
+    // including versions Cargo may no longer select for a fresh resolution.
+    super::put(dir, "native/Cargo.lock", include_str!("../hosts/native/module.Cargo.lock"))?;
     let code=format!("{mods}\nstruct GpuEngines{{{fields}}}impl GpuEngines{{fn new()->Self{{Self{{{init}}}}} fn call(&mut self,name:&str,args:&serde_json::Value,backend:&str,options:Option<&serde_json::Value>)->Result<serde_json::Value,String>{{match name{{{cases}_=>Err(\"CPU-only function\".into())}}}}}}\n{}",include_str!("../hosts/native/module-main.rs"));
     super::put(dir, "native/src/state-cli.rs", super::NATIVE_STATE_CLI)?;
     super::put(dir, "native/src/main.rs", code)
