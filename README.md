@@ -361,3 +361,8 @@ another same-named crate from replacing the shared result between those operatio
 Default builds keep their per-project target directories. The distribution's
 `build-model` captures dependency locks and hashes the package before publication;
 use locked builds and external caches to retain its integrity inventory.
+
+Generated native GPU packages declare their own Cargo workspace. They can be
+built inside an unrelated workspace without requiring its author to change
+membership or exclusions. `tests/generated_workspace.rs` checks the actual
+generated package through locked Cargo metadata in that enclosing workspace.

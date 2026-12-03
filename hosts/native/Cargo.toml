@@ -3,6 +3,7 @@ name = "ink-gpu-program"
 version = "0.1.0"
 edition = "2021"
 publish = false
+[workspace]
 [dependencies]
 num-bigint = "=0.4.8"
 sha2 = "=0.10.9"
