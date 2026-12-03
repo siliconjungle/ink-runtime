@@ -42,6 +42,78 @@ function program() {
 }
 const delay = ms => new Promise(r => setTimeout(r, ms));
 
+test('accepted replies and trace arguments are private snapshots across awaits and handlers', async () => {
+  let reads = 0, liveValue = 1;
+  const nested = new Uint32Array(new SharedArrayBuffer(4)); nested[0] = 1;
+  const raw = {get value() { reads++; return liveValue; }, nested, zero: -0, wide: 18446744073709551615n, bits: {F32Bits: 0x7fc12345}};
+  const m = {format: 'ink-tasks-v1', effects: [{name: 'fetch'}, {name: 'observe'}], tasks: [{
+    name: 'capture', params: [], steps: [
+      {kind: 'effect', callee: 'fetch', bind: 'reply', accept: 'accept'},
+      {kind: 'effect', callee: 'observe', args: ['argument'], uses: ['reply'], after: [0], accept: 'unit'},
+    ], ret: 'result', ret_uses: ['reply'],
+  }]};
+  const call = (name, args) => {
+    if (name === 'accept') {
+      assert.equal(args[0].value, 1);
+      queueMicrotask(() => { liveValue = 9; nested[0] = 9; raw.bits.F32Bits = 0; });
+      return true;
+    }
+    if (name === 'unit') return true;
+    return args[0];
+  };
+  const {result, trace} = await runTask({manifest: m, task: 'capture', args: [], call, effects: {
+    fetch: () => raw,
+    observe: value => { assert.equal(value.nested[0], 1); value.value = 9; value.nested[0] = 8; return null; },
+  }});
+  assert.equal(reads, 1);
+  assert.equal(result.value, 1);
+  assert.deepEqual(result.nested, [1]);
+  assert(Object.is(result.zero, -0));
+  assert.equal(result.wide, 18446744073709551615n);
+  assert.equal(result.bits.F32Bits, 0x7fc12345);
+  assert.deepEqual(trace.effects[0].reply, result);
+  assert.deepEqual(trace.effects[1].args, [result]);
+  assert.notEqual(trace.effects[0].reply, raw);
+});
+
+test('replayed replies are captured before acceptance and failed capture takes the fallback', async () => {
+  const m = {format: 'ink-tasks-v1', effects: [{name: 'fetch'}], tasks: [{name: 'capture', params: [], steps: [
+    {kind: 'effect', callee: 'fetch', bind: 'reply', accept: 'accept', fallback: 'fallback'},
+  ], ret: 'result', ret_uses: ['reply']}]};
+  const recorded = {format: 'ink-task-trace-v1', task: 'capture', effects: [{step: 0, effect: 'fetch', reply: {value: 1}}]};
+  let checked = 0;
+  const call = (name, args) => {
+    if (name === 'accept') { checked++; queueMicrotask(() => { recorded.effects[0].reply.value = 9; }); return args[0].value === 1; }
+    if (name === 'fallback') return {value: 0};
+    return args[0];
+  };
+  const run = await runTask({manifest: m, task: 'capture', args: [], call, replay: recorded});
+  assert.deepEqual(run.result, {value: 1});
+  assert.deepEqual(run.trace.effects[0].reply, {value: 1});
+  const rejected = await runTask({manifest: m, task: 'capture', args: [], call, effects: {fetch: () => ({value: () => 1})}});
+  assert.equal(checked, 1);
+  assert.deepEqual(rejected.result, {value: 0});
+  assert.equal(rejected.trace.effects[0].outcome, 'fallback');
+  assert.equal(typeof rejected.trace.effects[0].error, 'string');
+});
+
+test('replay compares exact nested values, signed zero, BigInts and bit tags', async () => {
+  const m = {format: 'ink-tasks-v1', effects: [], tasks: [{name: 'exact', params: [], steps: [], ret: 'result'}]};
+  const value = {items: [{zero: -0, wide: 18446744073709551615n, bits: {F64Bits: '18444492273895866369'}}]};
+  const {trace} = await runTask({manifest: m, task: 'exact', args: [], call: () => structuredClone(value)});
+  for (const change of [v => { v.items[0].zero = 0; }, v => { v.items[0].wide = '18446744073709551615n'; },
+    v => { v.items[0].bits.F64Bits = '18444492273895866368'; }]) {
+    const different = structuredClone(value); change(different);
+    await assert.rejects(replayTask({manifest: m, call: () => different, trace}), /differs/);
+  }
+  const reordered = {items: [{bits: value.items[0].bits, wide: value.items[0].wide, zero: -0}]};
+  assert.deepEqual((await replayTask({manifest: m, call: () => reordered, trace})).result, value);
+  for (const [recorded, actual] of [[-0, 0], [0, -0]]) {
+    const {trace} = await runTask({manifest: m, task: 'exact', args: [], call: () => recorded});
+    await assert.rejects(replayTask({manifest: m, call: () => actual, trace}), /differs/);
+  }
+});
+
 test('independent effects overlap, barriers wait and the result is sequential', async () => {
   let live = 0, peak = 0;
   const get = async x => { live++; peak = Math.max(peak, live); await delay(10); live--; return x + 1; };

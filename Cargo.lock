@@ -93,8 +93,19 @@ source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=844712891b2a
 dependencies = [
  "ink-abi",
  "ink-core",
- "ink-lowering-js",
+ "ink-lowering-js 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-js?rev=f8a5fd7dae670c0a0b32ab214862a28ff3d5b116)",
  "ink-lowering-rust",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "ink-lowering-js"
+version = "0.1.0"
+source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=660be2b93f88b12b2d62b11e4b8ed3e62c904093#660be2b93f88b12b2d62b11e4b8ed3e62c904093"
+dependencies = [
+ "ink-abi",
+ "ink-core",
  "serde_json",
  "sha2",
 ]
@@ -146,7 +157,7 @@ dependencies = [
  "ink-abi",
  "ink-core",
  "ink-lowering-gpu",
- "ink-lowering-js",
+ "ink-lowering-js 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-js?rev=660be2b93f88b12b2d62b11e4b8ed3e62c904093)",
  "ink-lowering-rust",
  "ink-lowering-wasm",
  "ink-native-support",

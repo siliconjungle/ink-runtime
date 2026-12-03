@@ -40,6 +40,28 @@ function task(manifest, name) {
 const isErr = v => v !== null && typeof v === 'object' && Object.hasOwn(v, 'Err');
 const isOk = v => v !== null && typeof v === 'object' && Object.hasOwn(v, 'Ok');
 
+// Capture portable Ink value containers once, before typed acceptance. Typed
+// arrays become owned Lists, including views backed by shared memory.
+function __taskCapture(value) {
+  const root = {value: structuredClone(value)}, pending = [root], seen = new WeakSet();
+  while (pending.length) {
+    const object = pending.pop();
+    if (seen.has(object)) continue;
+    seen.add(object);
+    for (const key of Object.keys(object)) {
+      let child = object[key];
+      if (ArrayBuffer.isView(child) && !(child instanceof DataView)) object[key] = child = Array.from(child);
+      if (child !== null && typeof child === 'object') {
+        const prototype = Object.getPrototypeOf(child);
+        if (!Array.isArray(child) && prototype !== Object.prototype && prototype !== null)
+          throw TypeError('effect values require portable Ink containers');
+        pending.push(child);
+      }
+    }
+  }
+  return root.value;
+}
+
 /**
  * Run one task.
  * @param {object} o
@@ -79,12 +101,15 @@ export async function runTask({manifest, call, task: name, args, effects = {}, r
 
   async function perform(i, s, values) {
     const effect = declared.get(s.callee);
-    const record = {step: i, effect: s.callee, args: values, outcome: 'accepted'};
+    const record = {step: i, effect: s.callee, args: __taskCapture(values), outcome: 'accepted'};
     let reply, failed = false;
     if (replay) {
       const r = recorded.get(i);
       if (!r || r.effect !== s.callee) throw Error(`trace has no reply for step ${i + 1}`);
-      if (Object.hasOwn(r, 'error')) { failed = true; record.error = r.error; } else { reply = r.reply; record.reply = reply; }
+      if (Object.hasOwn(r, 'error')) { failed = true; record.error = r.error; } else {
+        try { reply = __taskCapture(r.reply); record.reply = reply; }
+        catch (e) { failed = true; record.error = String(e?.message ?? e); }
+      }
     } else {
       const handler = effects[s.callee];
       try {
@@ -93,7 +118,9 @@ export async function runTask({manifest, call, task: name, args, effects = {}, r
         if (i > failedAt) throw Error('an earlier step ended the task');
         const own = new AbortController();
         controllers.set(i, own);
-        try { reply = await handler(...values, {effect, step: i, task: name, signal: signal ? AbortSignal.any([own.signal, signal]) : own.signal}); }
+        // Handlers own their arguments and replies. Capture once before the
+        // typed accept query, and keep that same snapshot for execution/trace.
+        try { reply = __taskCapture(await handler(...__taskCapture(values), {effect, step: i, task: name, signal: signal ? AbortSignal.any([own.signal, signal]) : own.signal})); }
         finally { controllers.delete(i); }
         record.reply = reply;
       } catch (e) { failed = true; record.error = String(e?.message ?? e); }
@@ -152,15 +179,38 @@ export async function runTask({manifest, call, task: name, args, effects = {}, r
   return {result: trace.result, trace};
 }
 
+// Task values use structural identity, including signed zero and exact bit tags.
+// Compare keys independently of insertion order, without string/BigInt coercion.
+function sameTaskValue(a, b) {
+  const pending = [[a, b]], seen = new WeakMap();
+  while (pending.length) {
+    const [x, y] = pending.pop();
+    if (Object.is(x, y)) continue;
+    if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object'
+      || Array.isArray(x) !== Array.isArray(y)) return false;
+    if (Array.isArray(x) && x.length !== y.length) return false;
+    let paired = seen.get(x);
+    if (paired?.has(y)) continue;
+    if (!paired) { paired = new WeakSet(); seen.set(x, paired); }
+    paired.add(y);
+    const keys = Object.keys(x), other = Object.keys(y);
+    if (keys.length !== other.length) return false;
+    for (const key of keys) {
+      if (!Object.hasOwn(y, key)) return false;
+      pending.push([x[key], y[key]]);
+    }
+  }
+  return true;
+}
+
 /** Re-run a recorded trace without calling handlers; the result must match. */
 export async function replayTask({manifest, call, trace}) {
   let replayed;
   try { replayed = (await runTask({manifest, call, task: trace.task, args: trace.args, replay: trace})).trace; }
   catch (e) { if (!(e instanceof TaskFailed)) throw e; replayed = e.trace; }
-  const same = (a, b) => JSON.stringify(a, (_, v) => typeof v === 'bigint' ? `${v}n` : v) === JSON.stringify(b, (_, v) => typeof v === 'bigint' ? `${v}n` : v);
   const kept = trace.effects.filter(r => r.outcome !== 'discarded').map(r => [r.step, r.outcome]);
-  if (!same(replayed.effects.filter(r => r.outcome !== 'discarded').map(r => [r.step, r.outcome]), kept)
-    || !same(replayed.result, trace.result) || Boolean(replayed.error) !== Boolean(trace.error)) {
+  if (!sameTaskValue(replayed.effects.filter(r => r.outcome !== 'discarded').map(r => [r.step, r.outcome]), kept)
+    || !sameTaskValue(replayed.result, trace.result) || Boolean(replayed.error) !== Boolean(trace.error)) {
     throw Error('replay differs from the recorded trace');
   }
   return replayed;
