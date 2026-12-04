@@ -4,6 +4,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 mod physical_identity;
+mod data_images;
+pub use data_images::emit_javascript_data_images;
 fn put(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
     fs::write(dir.join(name), bytes).map_err(|e| e.to_string())
 }
