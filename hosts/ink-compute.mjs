@@ -189,9 +189,10 @@ function compilePlan(plan, functions, native = false, literal = false) {
 }
 export async function loadInk(
   base,
-  { gpu = true, device = null, backend: defaultBackend = "auto", expectedCalls=32, policy="adaptive", staticBackend="cpu", costProfile=null, placementProfile=null, targetKey="", parallelism=0, workerTimeoutMs=30000, parallelU64Merge=false } = {},
+  { gpu = true, device = null, backend: defaultBackend = "auto", expectedCalls=32, policy="adaptive", staticBackend="cpu", costProfile=null, placementProfile=null, targetKey="", parallelism=0, workerTimeoutMs=30000, parallelU64Merge=false, profileAllocations=false } = {},
   lifetime=null,
 ) {
+  if(typeof profileAllocations!=='boolean')fail('profileAllocations must be a boolean');
   const costObjective=lifetime===ENGINE_LIFETIME?'engine':'session';
   const root = new URL(base, globalThis.location?.href ?? "http://localhost/");
   if (!root.pathname.endsWith("/")) root.pathname += "/";
@@ -242,7 +243,7 @@ export async function loadInk(
     try{workers=createWorkerPool(root,parallelism,{timeoutMs:workerTimeoutMs});}catch{return null}
     return workers;
   }
-  const adapter=createDevice({root, enabled:gpu, device, onLost:()=>{if(closed)return;gpuFailed=true;selector.clear();placement?.selector.clear()},fail,width,unpack,numericDestination,MAX_BYTES,parallelU64Merge});
+  const adapter=createDevice({root, enabled:gpu, device, onLost:()=>{if(closed)return;gpuFailed=true;selector.clear();placement?.selector.clear()},fail,width,unpack,numericDestination,MAX_BYTES,parallelU64Merge,profileAllocations});
   function ensurePacked(p) {
     for(const c of p.constants)if(!c.words)c.words=pack(c.javascript,c.type).words;
     return p;
@@ -778,6 +779,8 @@ export async function loadInk(
   }
   const runtime = {
     manifest,
+    allocationTrace:()=>adapter.allocationTrace(),
+    setAllocationRegion:id=>adapter.setAllocationRegion(id),
     describeSession: (plan,workload) => {
       try{
         if(closed)fail('Ink runtime is closed');
