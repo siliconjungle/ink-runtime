@@ -72,8 +72,13 @@ JSON-compatible U64 output convention (safe Number, otherwise decimal string).
 When the shared selector establishes a profile-free or static CPU choice at
 engine load, ordinary automatic calls use the direct captured CPU path. They
 do not rebuild profiling keys or run workload-feature encoding on every call.
-Whole-call profiles use `ink-complete-call-v2` scopes, including the runtime host
-identity; earlier transport prices cannot select the changed host implicitly.
+Legacy scalar hosts use `ink-complete-call-v3` scopes binding the runtime and
+physical GPU implementation. Packed pipelines use the shared ABI's compact
+`ink-complete-pipeline-v1` scope, binding the complete wiring, port shapes,
+outputs, feedback, dispatch schedule and ordinary/prepared lifetime as well as
+those implementation identities. Earlier function-list prices cannot select a
+pipeline with a different topology. The model must bound every known workload
+feature; missing or out-of-domain comparable evidence retains CPU.
 
 Packed compute engines also expose `const call = engine.prepareCall(name,args)`.
 Preparation synchronously owns one immutable typed snapshot and checked call
@@ -81,9 +86,9 @@ topology. `await call.run(options)` evaluates fresh primals, selects normally,
 and returns detached complete results. Selected CPU/GPU transport and workload
 descriptors can be retained across runs. `await call.close()` stops new runs,
 drains accepted work, and releases captures. Changing model inputs require new
-preparation. Prepared calls have their own `ink-prepared-call-v1` profile scope
-around the ordinary scope; setup must be measured separately and ordinary-call
-profiles cannot price this lifetime. This API is distinct from borrowed-output
+preparation. Prepared packed calls bind their own lifetime within the complete-pipeline
+scope; setup must be measured separately and ordinary-call profiles cannot price
+this lifetime. This API is distinct from borrowed-output
 `prepareCpuCall` and resident `prepareGpuPipeline`.
 
 Preparation for a known CPU/GPU consumer prefers packed transport for eligible
@@ -415,3 +420,14 @@ identities. Comparable lifecycle evidence is still required for automatic choice
 fallback and both routing entry points. Default and explicit-none artifacts
 match byte for byte; bounded variants retain identical CPU/JavaScript code and
 source identities while changing graph shape and physical GPU price identity.
+
+Offline measurement tools can call `await engine.describePipelineCall(plan)` to
+capture a validated complete-pipeline cost context without executing the source
+computation. A prepared call exposes `await call.describe()` for its retained
+snapshot and lifetime. Native generated programs provide
+`--describe-pipeline-call PLAN.json` for the same Rust ABI contract. Descriptions
+contain no predicted time and trigger no profitability probes. They distinguish
+proportional port distributions even when aggregate feature totals coincide.
+Metadata replies are detached; browser reuse shares the existing bounded
+8 MB / 256-entry decision cache. This does not complete cold/warm preparation
+accounting or establish comparable full-lifecycle costs automatically.

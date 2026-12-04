@@ -1,7 +1,7 @@
 import {width,pack,unpack,capture,captureTransport,numericDestination} from "./ink-abi.mjs";
 import * as deviceLowering from "./ink-device.mjs";
 const {createDevice,dispatchCount,fieldPath,reducible,decodeComponents,combineWords,lanes} = deviceLowering;
-import {createSelector,profileScope,workloadFeatures,sessionWorkload,sessionContext} from "./backend-selection.mjs";
+import {createSelector,pipelineCallContext,sessionWorkload,sessionContext} from "./backend-selection.mjs";
 import {pipelineScope,segmentOutputs,segmentContexts,placementBackends} from './pipeline-contract.mjs';
 import {createPackedCall} from "./prepared-wasm.mjs";
 import {completeSession} from './complete-session.mjs';
@@ -306,7 +306,7 @@ export async function loadInk(
       for (let i = 0; i < p.steps.length; i++) {
         const s = p.steps[i];
         const args = s.args.map((a) =>
-          a.input ? resolve(inputs.get(a.input)) : resolve(a),
+          a.input!==undefined ? resolve(inputs.get(a.input)) : resolve(a),
         );
         const final=iteration===p.iterations-1;
         values[i] = cpuCall(s.f, args, (data,borrowed)=>{
@@ -358,7 +358,7 @@ export async function loadInk(
     for(let iteration=0;iteration<p.iterations;iteration++) {
       for(let i=0;i<p.steps.length;i++) {
         const s=p.steps[i];
-        const args=s.args.map(a=>a.input?resolve(inputs.get(a.input)):resolve(a));
+        const args=s.args.map(a=>a.input!==undefined?resolve(inputs.get(a.input)):resolve(a));
         values[i]=s.f.parallel ? await javascript.callAsync(s.f.name,args) : s.f.javascript(...args);
       }
       for(const [input,stage] of p.feedback)inputs.set(input,{kind:'value',value:values[stage]});
@@ -423,9 +423,9 @@ export async function loadInk(
         const outputs=segmentOutputs(p,s.start,s.end);
         const ports={};
         const resolve=a=>{
-          if(!a.input&&a.kind==='step'&&a.index>=s.start)return {step:p.steps[a.index].id};
-          const key=a.input?`i:${a.input}`:`${a.kind}:${a.index}`;
-          ports[key]=a.input?inputs.get(a.input):a.kind==='constant'?constants[a.index]:values[a.index];
+          if(a.input===undefined&&a.kind==='step'&&a.index>=s.start)return {step:p.steps[a.index].id};
+          const key=a.input!==undefined?`i:${a.input}`:`${a.kind}:${a.index}`;
+          ports[key]=a.input!==undefined?inputs.get(a.input):a.kind==='constant'?constants[a.index]:values[a.index];
           return {input:key};
         };
         const plan={inputs:ports,steps:p.steps.slice(s.start,s.end).map(step=>({id:step.id,call:step.f.name,args:step.args.map(resolve)})),outputs};
@@ -502,11 +502,8 @@ export async function loadInk(
     if(backend==='auto'&&earlyDecision?.backend==='cpu'){await ensureCpu();return {...runCpu(p),backend:'cpu',reason:earlyDecision.reason,profile:structuredClone(earlyDecision)};}
     let context=p.selectionContext;
     if(!context) {
-      const ordinaryScope=profileScope(manifest,p.steps.map(s=>s.f.name).join('|'));
-      const scope=p.reusable&&ordinaryScope!==null?JSON.stringify(['ink-prepared-call-v2',ordinaryScope]):ordinaryScope;
       const graphMode=p.steps.some(s=>s.f.graph_required);
-      const features=await workloadFeatures({inputs:p.constants.map(c=>({list:c.type.kind==='list',count:c.count,bytes:c.byteLength??c.words.byteLength})),outputs:p.outputs.map(id=>p.steps[p.ids.get(id)].count??0),stages:p.steps.map(s=>({dispatches:dispatchCount({steps:[{...s,f:{...s.f,graph_required:graphMode}}]})})),iterations:p.iterations});
-      context={scope,boundary:'captured-owned',features};
+      context=await pipelineCallContext(manifest,p,p.steps.map(s=>dispatchCount({steps:[{...s,f:{...s.f,graph_required:graphMode}}]})));
       if(p.reusable)p.selectionContext=context;
     }
 
@@ -543,7 +540,7 @@ export async function loadInk(
     for(let k=0;k<iterations;k++) {
       for(let i=0;i<p.steps.length;i++) {
         const step=p.steps[i];
-        const args=step.args.map(a=>a.input?s.inputs.get(a.input):a.kind==='step'?s.values[a.index]:p.constants[a.index]);
+        const args=step.args.map(a=>a.input!==undefined?s.inputs.get(a.input):a.kind==='step'?s.values[a.index]:p.constants[a.index]);
         s.values[i]=cpuCall(step.f,args,(data,borrowed)=>borrowed?{...data,words:data.words.slice()}:data);
       }
       for(const [name,i] of p.feedback)s.inputs.set(name,s.values[i]);
@@ -788,6 +785,13 @@ export async function loadInk(
         return sessionContext(manifest,p,forecast,dispatchCount(p),{cpu:!!cpu,gpu:adapter.preparation(p)},costObjective);
       }catch(error){return Promise.reject(error);}
     },
+    describePipelineCall: plan => {
+      try{
+        if(closed)fail('Ink runtime is closed');
+        const p=compilePlan(plan,functions,'capture'),graphMode=p.steps.some(s=>s.f.graph_required);
+        return pipelineCallContext(manifest,p,p.steps.map(s=>dispatchCount({steps:[{...s,f:{...s.f,graph_required:graphMode}}]})));
+      }catch(error){return Promise.reject(error);}
+    },
     describePipeline: plan => {
       let prepared;try{if(closed)fail('Ink runtime is closed');prepared=compilePlan(plan,functions,false);}catch(error){return Promise.reject(error)}
       return Promise.resolve(segmentContexts(manifest,prepared));
@@ -836,6 +840,11 @@ export async function loadInk(
       prepared.reusable=true;
       let stopped=false;
       return Object.freeze({
+        describe: ()=>{
+          if(stopped||closed)return Promise.reject(Error('Ink prepared call is closed'));
+          const p=prepared,graphMode=p.steps.some(s=>s.f.graph_required);
+          return pipelineCallContext(manifest,p,p.steps.map(s=>dispatchCount({steps:[{...s,f:{...s.f,graph_required:graphMode}}]})));
+        },
         run: options=>{
           if(stopped||closed)return Promise.reject(Error('Ink prepared call is closed'));
           const p=prepared;

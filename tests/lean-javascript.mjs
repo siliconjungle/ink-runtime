@@ -17,6 +17,25 @@ const specs=[
  ['stepRecord',[{kind:'record',fields:[{name:'step',type:u32}]}],u32],
 ];
 const functions=specs.map(([name,params,result],index)=>({index,name,params:params.map(type=>({type})),result,shader:null}));
+const implementation={core_sha256:'c'.repeat(64),cpu_rust_sha256:'d'.repeat(64),javascript_sha256:'e'.repeat(64),runtime_host_sha256:'f'.repeat(64),gpu_implementation_sha256:'a'.repeat(64)};
+const {pipelineCallContext}=await import('../hosts/backend-selection.mjs');
+const widths=t=>t.kind==='list'?widths(t.element):t.kind==='record'?t.fields.reduce((n,f)=>n+widths(f.type),0):t.kind==='u64'?2:1;
+const measuredScopes=new Map();
+for(const name of ['increment','identity','floatIdentity','stepRecord']){
+ const f=functions.find(f=>f.name===name);
+ for(const gpu of [false,true]){
+  const p={constants:f.params.map(p=>({type:p.type,count:1,byteLength:widths(p.type)*4})),inputs:new Map(),steps:[{id:'result',f,args:f.params.map((_,index)=>({kind:'constant',index})),count:gpu?1:null}],ids:new Map([['result',0]]),outputs:['result'],feedback:new Map(),iterations:1};
+  measuredScopes.set(name+gpu,(await pipelineCallContext(implementation,p,[1])).scope);
+ }
+}
+const savedProfile=(name,backend='javascript')=>{
+ const scope=measuredScopes.get(name+(backend==='gpu'));
+ assert.equal(typeof scope,'string');
+ const domains={input_elements:[0,1_000_000],input_bytes:[0,8_000_000],dispatches:[0,100],iterations:[1,1]};
+ if(backend==='gpu')domains.output_capacity_elements=[0,1_000_000];
+ return {schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains,backends:{cpu:{intercept_ns:1000,terms:{}},[backend]:{intercept_ns:10,terms:{}}}}}};
+};
+
 
 async function fixture(run,options={}) {
  const dir=await mkdtemp(join(tmpdir(),'ink-lean-runtime-'));
@@ -37,13 +56,13 @@ async function fixture(run,options={}) {
   assert.ok([0,4,6,7,9].includes(index),'mock CPU handles increment and flat identities');const words=index===0?xs.map(x=>(x+1)>>>0):xs,out=exports.ink_alloc(words.length,4);new Uint32Array(memory.buffer,out,words.length).set(words);view.setUint32(hp,out,true);view.setUint32(hc,words.length,true);
  }};
  const manifestFunctions=options.gpu?functions.map(f=>f.name==='increment'?{...f,shader:'mock.wgsl',lengths:[0]}:f):functions;
- globalThis.fetch=async url=>String(url).endsWith('manifest.json')?{json:async()=>({schema:2,core_sha256:'fixture',gpu_implementation_sha256:options.gpuImplementationSha256===undefined?'a'.repeat(64):options.gpuImplementationSha256,functions:manifestFunctions})}:{arrayBuffer:async()=>new ArrayBuffer(0)};
+ globalThis.fetch=async url=>String(url).endsWith('manifest.json')?{json:async()=>({schema:2,...implementation,gpu_implementation_sha256:options.gpuImplementationSha256===undefined?'a'.repeat(64):options.gpuImplementationSha256,functions:manifestFunctions})}:{arrayBuffer:async()=>new ArrayBuffer(0)};
  WebAssembly.instantiate=async(...args)=>{if(args[0]?.byteLength)return oldInstantiate(...args);wasmLoads++;return {instance:{exports}}};
  try {
   const {loadInk}=await import(pathToFileURL(join(dir,'ink-compute.mjs')));
   const runtime=await loadInk(pathToFileURL(`${dir}/`),{gpu:false,backend:'javascript',...options});
   const codec=await import(pathToFileURL(abiFile));
-  await run(runtime,()=>cpuCalls,()=>wasmLoads,()=>codec.packCalls);
+  await run(runtime,()=>cpuCalls,()=>wasmLoads,()=>codec.packCalls,options=>loadInk(pathToFileURL(`${dir}/`),{gpu:false,backend:'auto',...options}));
  }finally{globalThis.fetch=oldFetch;WebAssembly.instantiate=oldInstantiate;await rm(dir,{recursive:true,force:true});}
 }
 
@@ -117,8 +136,7 @@ test('scalar host binds native JS and lazily retains its Wasm fallback',async()=
 });
 
 test('saved adaptive JS selection performs exactly one call and never loads Wasm',async()=>{
- const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),'increment']);
- const profile={schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},javascript:{intercept_ns:10,terms:{}}}}}};
+ const profile=savedProfile('increment');
  await fixture(async(runtime,cpuCalls,wasmLoads)=>{
   for(let i=0;i<40;i++)assert.deepEqual((await runtime.call('increment',[new Uint32Array([4294967295,3])])).value,[0,4]);
   assert.equal(cpuCalls(),0);assert.equal(wasmLoads(),0);
@@ -142,8 +160,7 @@ test('prepared GPU output selection captures caller plan before queued preparati
 });
 
 test('adaptive JS reuses its private U32 capture and retains packed-host owned Array outputs',async()=>{
- const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),'identity']);
- const profile={schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},javascript:{intercept_ns:10,terms:{}}}}}};
+ const profile=savedProfile('identity');
  await fixture(async(runtime,cpuCalls,wasmLoads)=>{
   const xs=Uint32Array.of(0,4294967295);const pending=runtime.call('identity',[xs]);xs.fill(99);
   const a=(await pending).value;assert.ok(Array.isArray(a));assert.deepEqual(a,[0,4294967295]);
@@ -153,10 +170,6 @@ test('adaptive JS reuses its private U32 capture and retains packed-host owned A
  },{backend:'auto',policy:'adaptive',targetKey:'test',costProfile:profile});
 });
 
-const savedProfile=(name,backend='javascript')=>{
- const scope=JSON.stringify(['ink-complete-call-v3','fixture',null,null,null,'a'.repeat(64),name]);
- return {schema:1,target_key:'test',models:{[scope]:{boundary:'captured-owned',domains:{input_elements:[0,100]},backends:{cpu:{intercept_ns:1000,terms:{}},[backend]:{intercept_ns:10,terms:{}}}}}};
-};
 test('adaptive native float capture precedes the queue and JS never packs transport',async()=>fixture(async(runtime,cpuCalls,wasmLoads,packCalls)=>{
  const values=[1/3,-0,{F32Bits:0x7fc12345}];
  const pending=runtime.call('floatIdentity',[values]);values[0]=99;values[2].F32Bits=0;
@@ -251,3 +264,31 @@ test('missing physical identity cannot acquire a prepared-call measurement key',
   await prepared.close();
  },{backend:'auto',targetKey:'test',costProfile,gpuImplementationSha256:null});
 });
+
+test('complete pipeline price scope distinguishes wiring, labels, feedback and port distribution',async()=>fixture(async(runtime,cpuCalls,wasmLoads,packCalls,reload)=>{
+ const plan={inputs:{rows:[1,2]},steps:[{id:'a',call:'increment',args:[{input:'rows'}]},{id:'b',call:'increment',args:[{step:'a'}]}],outputs:['b']};
+ const dependent=await runtime.describePipelineCall(plan);
+ const independent=structuredClone(plan);independent.steps[1].args=[{input:'rows'}];
+ const other=await runtime.describePipelineCall(independent);
+ assert.notEqual(dependent.scope,other.scope);assert.deepEqual(dependent.features,other.features);
+ const domains=Object.fromEntries(Object.entries(dependent.features).map(([name,value])=>[name,[value,value]]));
+ const measured=await reload({targetKey:'wiring',costProfile:{schema:1,target_key:'wiring',models:{[dependent.scope]:{boundary:dependent.boundary,domains,backends:{cpu:{intercept_ns:1000,terms:{}},javascript:{intercept_ns:10,terms:{}}}}}}});
+ const first=await measured.pipeline(plan);assert.equal(first.backend,'javascript');assert.deepEqual(first.values.b,[3,4]);
+ const second=await measured.pipeline(independent);assert.equal(second.backend,'cpu');assert.deepEqual(second.values.b,[2,3]);
+ const labels=structuredClone(plan);labels.steps[0].id='renamed';labels.steps[1].args=[{step:'renamed'}];assert.notEqual((await runtime.describePipelineCall(labels)).scope,dependent.scope);
+ const outputs=structuredClone(plan);outputs.outputs=['a'];assert.notEqual((await runtime.describePipelineCall(outputs)).scope,dependent.scope);
+ const feedback=structuredClone(plan);feedback.feedback={rows:'a'};feedback.iterations=2;
+ const feedbackOther=structuredClone(feedback);feedbackOther.feedback.rows='b';assert.notEqual((await runtime.describePipelineCall(feedback)).scope,(await runtime.describePipelineCall(feedbackOther)).scope);
+ const prepared=runtime.prepareCall('increment',[[1,2]]);const description=await prepared.describe();assert.notEqual(description.scope,(await runtime.describePipelineCall({steps:[{id:'result',call:'increment',args:[[1,2]]}],outputs:['result']})).scope);await prepared.close();await assert.rejects(prepared.describe(),/closed/);
+ await measured.close();await runtime.close();await assert.rejects(runtime.describePipelineCall(plan),/closed/);
+},{backend:'auto'}));
+
+test('pipeline context memoization keeps complete keys, detached replies and fresh ingress checks',async()=>fixture(async runtime=>{
+ const plan={inputs:{rows:[1,2]},steps:[{id:'a',call:'increment',args:[{input:'rows'}]}],outputs:['a']};
+ const first=await runtime.describePipelineCall(plan),scope=first.scope,features=structuredClone(first.features);
+ first.scope='changed';first.features.input_bytes=999;first.required_domains.length=0;
+ const next=await runtime.describePipelineCall(plan);assert.equal(next.scope,scope);assert.deepEqual(next.features,features);assert.ok(next.required_domains.length>0);
+ const pending=runtime.describePipelineCall(plan);plan.steps[0].id='changed';plan.outputs[0]='changed';assert.equal((await pending).scope,scope);assert.notEqual((await runtime.describePipelineCall(plan)).scope,scope);
+ plan.inputs.rows[0]=-1;await assert.rejects(runtime.describePipelineCall(plan),/u32|range/);
+ await runtime.close();
+},{backend:'auto'}));

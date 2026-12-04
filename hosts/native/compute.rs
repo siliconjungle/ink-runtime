@@ -307,6 +307,25 @@ fn compile(v: &Value, m: &Value) -> Result<Plan> {
     }
     Ok(p)
 }
+fn pipeline_cost_context(manifest:&Value,p:&Plan)->Result<Value>{
+    let mut types=vec![Value::Null;p.constants.len()];
+    for reference in p.inputs.values().chain(p.steps.iter().flat_map(|s|s.args.iter())) {
+        if !reference.step {types[reference.index]=reference.ty.clone();}
+    }
+    let units=|s:&str|s.to_owned();
+    let graph_mode=p.steps.iter().any(|s|s.f["graph_required"].as_bool()==Some(true));
+    let implementation=["core_sha256","cpu_rust_sha256","javascript_sha256","runtime_host_sha256","gpu_implementation_sha256"]
+        .into_iter().map(|key|(key.to_string(),manifest[key].clone())).collect::<serde_json::Map<_,_>>();
+    let pipeline=json!({
+        "constants":p.constants.iter().enumerate().map(|(i,c)|json!({"type":types[i],"count":c.count,"bytes":c.words.len()*4})).collect::<Vec<_>>(),
+        "inputs":p.inputs.iter().map(|(name,r)|json!([units(name),r.index])).collect::<Vec<_>>(),
+        "steps":p.steps.iter().map(|s|json!({"id":units(&s.id),"function":s.f["name"],
+            "args":s.args.iter().map(|a|if let Some(name)=&a.input{json!({"kind":"input","name":units(name)})}else{json!({"kind":if a.step{"step"}else{"constant"},"index":a.index})}).collect::<Vec<_>>(),
+            "capacity":s.count,"result_list":s.f["result"]["kind"]=="list","dispatches":if graph_mode{s.f["graph"]["nodes"].as_array().map_or(0,|nodes|nodes.iter().map(|n|n["schedule"]["passes"].as_array().map_or(1,Vec::len)).sum::<usize>())}else{usize::from(s.count.unwrap_or(0)>0)}})).collect::<Vec<_>>(),
+        "outputs":p.outputs,"feedback":p.feedback.iter().map(|(name,index)|json!([units(name),index])).collect::<Vec<_>>(),"iterations":p.iterations,
+    });
+    ink_abi::pipeline_context::context(&json!({"implementation":implementation,"lifetime":"call","pipeline":pipeline}))
+}
 fn cpu_call(f: &Value, args: &[Data]) -> Result<Data> {
     if !f["precondition"].is_null() && cpu_call(&f["precondition"],args)?.words.first()!=Some(&1) {
         return Err("contract precondition failed".into());
@@ -1039,6 +1058,10 @@ impl Engine {
     pub fn close(&mut self, session: u64) -> Result<()> {
         self.sessions.remove(&session).map(|_| ()).ok_or("unknown session".into())
     }
+    /// Describe complete-call measurement without executing source operations.
+    pub fn describe_pipeline_call(&self, source: &Value) -> Result<Value> {
+        pipeline_cost_context(&self.manifest, &compile(source, &self.manifest)?)
+    }
     pub fn pipeline(&mut self, source: &Value, backend: Backend) -> Result<Value> {
         let p = compile(source, &self.manifest)?;
         if backend==Backend::GpuRequired && p.reason.is_some(){return Err(p.reason.clone().unwrap());}
@@ -1052,14 +1075,9 @@ impl Engine {
             });
             return Ok(r);
         }
-        let scope=backend::profile_scope(&self.manifest,&p.steps.iter().map(|s|s.f["name"].as_str().unwrap()).collect::<Vec<_>>().join("|"));
-        let graph_mode=p.steps.iter().any(|s|s.f["graph_required"].as_bool()==Some(true));
-        let list_constants=p.inputs.values().chain(p.steps.iter().flat_map(|s|s.args.iter())).filter(|r|!r.step&&r.ty["kind"]=="list").map(|r|r.index).collect::<std::collections::BTreeSet<_>>();
-        let inputs=p.constants.iter().enumerate().map(|(i,c)|json!({"list":list_constants.contains(&i),"count":c.count,"bytes":c.words.len()*4})).collect::<Vec<_>>();
-        let outputs=p.outputs.iter().map(|i|p.steps[*i].count.unwrap_or(0)).collect::<Vec<_>>();
-        let stages=p.steps.iter().map(|s|json!({"dispatches":if graph_mode{s.f["graph"]["nodes"].as_array().map_or(0,|nodes|nodes.iter().map(|n|n["schedule"]["passes"].as_array().map_or(1,Vec::len)).sum::<usize>())}else{usize::from(s.count.unwrap_or(0)>0)}})).collect::<Vec<_>>();
-        let features=ink_abi::selection::features(&json!({"inputs":inputs,"outputs":outputs,"stages":stages,"iterations":p.iterations}))?;
-        let decision=ink_abi::selection::decide(&self.selection_options,&json!({"scope":scope,"boundary":"captured-owned","features":features}),&["cpu".into(),"gpu".into()])?;
+        let context=if self.selection_options["cost_profile"].is_null(){json!({})}
+            else{pipeline_cost_context(&self.manifest,&p).unwrap_or_else(|_|json!({}))};
+        let decision=ink_abi::selection::decide(&self.selection_options,&context,&["cpu".into(),"gpu".into()])?;
         if backend==Backend::Auto && decision["backend"]=="cpu"{let mut r=cpu(&p)?;r["backend"]=json!("cpu");r["reason"]=decision["reason"].clone();r["profile"]=decision;return Ok(r);}
         let selected = (|| -> Result<Value> {
             if let Some(e) = &self.gpu_error {

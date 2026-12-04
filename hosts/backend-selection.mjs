@@ -7,6 +7,27 @@ export function profileScope(manifest,entry){
  if(typeof gpu!=='string'||!/^[0-9a-f]{64}$/.test(gpu))return null;
  return JSON.stringify(['ink-complete-call-v3',manifest.core_sha256,manifest.cpu_rust_sha256,manifest.javascript_sha256,manifest.runtime_host_sha256,gpu,entry]);
 }
+// The common ABI hashes complete topology and per-port shapes, and computes
+// features in the same call. Opaque host names use UTF-16 units, never UTF-8
+// reinterpretation. Missing/unsupported measurement descriptions retain CPU.
+const nameUnits=value=>typeof value.isWellFormed==='function'&&value.isWellFormed()?value:Array.from({length:value.length},(_,i)=>value.charCodeAt(i));
+export async function pipelineCallContext(manifest,p,dispatches){
+ const implementation=Object.fromEntries(['core_sha256','cpu_rust_sha256','javascript_sha256','runtime_host_sha256','gpu_implementation_sha256'].map(key=>[key,manifest[key]??null]));
+ const request={implementation,lifetime:p.reusable?'prepared':'call',pipeline:{
+  constants:p.constants.map(c=>({type:c.type,count:c.count,bytes:c.byteLength??c.words?.byteLength})),
+  inputs:[...p.inputs].map(([name,r])=>[nameUnits(name),r.index]),
+  steps:p.steps.map((step,i)=>({id:nameUnits(step.id),function:step.f.name,args:step.args.map(a=>a.input!==undefined?{kind:'input',name:nameUnits(a.input)}:{kind:a.kind,index:a.index}),capacity:step.count??null,result_list:step.f.result.kind==='list',dispatches:dispatches[i]})),
+  outputs:p.outputs.map(id=>p.ids.get(id)),feedback:[...p.feedback].map(([name,index])=>[nameUnits(name),index]),iterations:p.iterations,
+ }};
+ try{
+  const key=JSON.stringify({operation:'pipeline-context',request}),group='ink-pipeline-context-cache-v1';
+  const hit=cachedDecision(group,key);if(hit!==undefined)return JSON.parse(hit);
+  // Reuse the existing bounded metadata/decision cache, not a second budget.
+  // The complete descriptor key is privately captured before the loader yields.
+  const result=await selectionRequest(JSON.parse(key));
+  rememberDecision(group,key,JSON.stringify(result));return result;
+ }catch{return {};}
+}
 export async function validateCostProfile(profile,targetKey){await selectionRequest({operation:'validate',profile,target_key:targetKey});return profile==null?null:structuredClone(profile);}
 // An explicit preparation owns one private snapshot and encoding. Opaque tokens
 // hold no device or execution state and cannot be forged by shape or name.
