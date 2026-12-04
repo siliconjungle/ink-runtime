@@ -6,6 +6,10 @@ use std::{fs, path::Path};
 mod physical_identity;
 mod data_images;
 pub use data_images::emit_javascript_data_images;
+mod value_links;
+pub use value_links::emit_javascript_libraries;
+/// Explicit offline region profiling; contains no plan selection or live probes.
+pub const EXECUTION_RECORDER_JS:&str=include_str!("../hosts/execution-lifecycle.mjs");
 fn put(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
     fs::write(dir.join(name), bytes).map_err(|e| e.to_string())
 }
