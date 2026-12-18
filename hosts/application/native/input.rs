@@ -2,7 +2,7 @@ use crate::model::{Event, Input};
 #[cfg(feature = "application-proof")]
 #[path = "controller_check.rs"]
 pub mod check;
-use gilrs::{Axis, Button, Gilrs};
+use gilrs::{Axis, Button, EventType, Gilrs};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -19,7 +19,53 @@ struct Pad {
     axes: [f32; 4],
     buttons: [f32; 17],
 }
-fn normalized(pad: gilrs::Gamepad<'_>) -> Pad {
+// gilrs turns hats into virtual button events. On an unmapped device those
+// virtual codes may have no reverse mapping in Gamepad::button_data.
+#[derive(Default)]
+struct Hats(BTreeMap<u32, [f32; 4]>);
+
+impl Hats {
+    fn record(&mut self, id: u32, button: Button, value: f32) {
+        let index = match button {
+            Button::DPadUp => 0,
+            Button::DPadDown => 1,
+            Button::DPadLeft => 2,
+            Button::DPadRight => 3,
+            _ => return,
+        };
+        if self.0.len() < 32 || self.0.contains_key(&id) {
+            self.0.entry(id).or_default()[index] = finite(value, 0.0);
+        }
+    }
+    fn remove(&mut self, id: u32) {
+        self.0.remove(&id);
+    }
+}
+
+fn finite(value: f32, min: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trigger(value: Option<f32>) -> f32 {
+    // A driver axis is bipolar. Account for the small offset gilrs adds to
+    // center odd integer ranges, such as a 0..255 analog trigger.
+    let Some(value) = value.filter(|v| v.is_finite()) else {
+        return 0.0;
+    };
+    let pressure = (value + 1.0) * 0.5;
+    if pressure < 0.01 {
+        0.0
+    } else {
+        pressure.min(1.0)
+    }
+}
+
+fn normalized(pad: gilrs::Gamepad<'_>, hats: Option<&[f32; 4]>) -> Pad {
     // gilrs reports +Y up. The Ink and W3C standard gamepad convention is down.
     let axes = [
         pad.value(Axis::LeftStickX),
@@ -27,7 +73,7 @@ fn normalized(pad: gilrs::Gamepad<'_>) -> Pad {
         pad.value(Axis::RightStickX),
         -pad.value(Axis::RightStickY),
     ];
-    let buttons = [
+    let codes = [
         Button::South,
         Button::East,
         Button::West,
@@ -45,13 +91,39 @@ fn normalized(pad: gilrs::Gamepad<'_>) -> Pad {
         Button::DPadLeft,
         Button::DPadRight,
         Button::Mode,
-    ]
-    .map(|b| {
-        pad.button_data(b)
-            .map_or(0.0, |v| v.value().clamp(0.0, 1.0))
-    });
+    ];
+    let mut buttons = codes.map(|b| pad.button_data(b).map_or(0.0, |v| finite(v.value(), 0.0)));
+    if let Some(hat) = hats {
+        // A virtual direction can be present without a mapped button code.
+        for (i, &value) in hat.iter().enumerate() {
+            if pad.button_code(codes[12 + i]).is_none() {
+                buttons[12 + i] = value;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if pad.mapping_source() == gilrs::MappingSource::Driver
+        && pad.button_code(Button::LeftTrigger2).is_none()
+        && pad.button_code(Button::RightTrigger2).is_none()
+        && pad.button_code(Button::South).is_some()
+        && [
+            Axis::LeftStickX,
+            Axis::LeftStickY,
+            Axis::RightStickX,
+            Axis::RightStickY,
+            Axis::LeftZ,
+            Axis::RightZ,
+        ]
+        .iter()
+        .all(|a| pad.axis_code(*a).is_some())
+    {
+        // Generic Linux dual-stick layouts can expose the two triggers as
+        // ABS_Z and ABS_RZ. An explicit controller map always takes priority.
+        buttons[6] = trigger(pad.axis_data(Axis::LeftZ).map(|x| x.value()));
+        buttons[7] = trigger(pad.axis_data(Axis::RightZ).map(|x| x.value()));
+    }
     Pad {
-        axes: axes.map(|x| x.clamp(-1.0, 1.0)),
+        axes: axes.map(|x| finite(x, -1.0)),
         buttons,
     }
 }
@@ -98,6 +170,7 @@ pub struct Inputs {
     position: Option<(f64, f64)>,
     mods: ModifiersState,
     pads: Option<Gilrs>,
+    hats: Hats,
     previous: BTreeMap<u32, Pad>,
 }
 impl Inputs {
@@ -111,6 +184,7 @@ impl Inputs {
             position: None,
             mods: ModifiersState::empty(),
             pads: None,
+            hats: Hats::default(),
             previous: BTreeMap::new(),
         };
         match Gilrs::new() {
@@ -140,13 +214,22 @@ impl Inputs {
         let mut next = BTreeMap::new();
         if let Some(pads) = &mut self.pads {
             for _ in 0..4096 {
-                if pads.next_event().is_none() {
+                let Some(event) = pads.next_event() else {
                     break;
+                };
+                let id = usize::from(event.id) as u32;
+                match event.event {
+                    EventType::ButtonChanged(button, value, _) => {
+                        self.hats.record(id, button, value)
+                    }
+                    EventType::Connected | EventType::Disconnected => self.hats.remove(id),
+                    _ => {}
                 }
             }
             if self.focused {
                 for (id, pad) in pads.gamepads().take(32) {
-                    next.insert(usize::from(id) as u32, normalized(pad));
+                    let id = usize::from(id) as u32;
+                    next.insert(id, normalized(pad, self.hats.0.get(&id)));
                 }
             }
         }
@@ -286,6 +369,35 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hats_survive_focus_and_release_without_retaining_disconnected_devices() {
+        let mut hats = Hats::default();
+        hats.record(5, Button::South, 1.0);
+        assert!(hats.0.is_empty());
+        hats.record(5, Button::DPadUp, 1.0);
+        hats.record(5, Button::DPadRight, 2.0);
+        hats.record(5, Button::DPadLeft, f32::NAN);
+        assert_eq!(hats.0[&5], [1., 0., 0., 1.]);
+        hats.record(5, Button::DPadUp, 0.0);
+        assert_eq!(hats.0[&5], [0., 0., 0., 1.]);
+        hats.remove(5);
+        assert!(hats.0.is_empty());
+        for id in 0..45 {
+            hats.record(id, Button::DPadDown, 1.0);
+        }
+        assert_eq!(hats.0.len(), 32);
+        hats.record(0, Button::DPadDown, 0.0);
+        assert_eq!(hats.0[&0], [0.; 4]);
+    }
+    #[test]
+    fn analog_triggers_preserve_pressure_and_start_neutral() {
+        for sample in [None, Some(-1.0), Some(-0.9921875), Some(f32::NAN)] {
+            assert_eq!(trigger(sample), 0.);
+        }
+        assert_eq!(trigger(Some(0.0)), 0.5);
+        assert_eq!(trigger(Some(1.0)), 1.);
+        assert_eq!(trigger(Some(1.1)), 1.);
+    }
     #[test]
     fn controller_events_are_ordered_and_suppress_identical_samples() {
         let mut pad = Pad::default();

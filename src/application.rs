@@ -16,6 +16,7 @@ pub fn emit_web(web: &Path) -> LangResult<()> {
         "application.mjs",
         "model-host.mjs",
         "platform.mjs",
+        "gamepad.mjs",
         "assets.mjs",
         "device.mjs",
         "queue.mjs",

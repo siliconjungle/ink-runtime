@@ -1,3 +1,5 @@
+import {pollPads} from './gamepad.mjs';
+export {pollPads};
 import manifest from './manifest.mjs';
 import {digest} from './assets.mjs';
 
@@ -133,25 +135,6 @@ export class AudioHost {
   async close(){if(this.#closed)return;for(const id of this.#voices.keys())this.stop(id);this.#closed=true;if(this.#context?.state!=='closed')await this.#context?.close?.();}
 }
 
-// Standard browser button indices and normalized axes. Gamepad state is sampled
-// in ascending index order. Never expose a hardware name or persistent ID.
-export function pollPads(previous,devices,emit) {
-  const seen=new Set();
-  for(const pad of Array.from(devices).filter(p=>p?.connected&&p.mapping==='standard').sort((a,b)=>a.index-b.index)) {
-    const id=pad.index;
-    if(!Number.isInteger(id)||id<0||id>31)continue;
-    seen.add(id);
-    const old=previous.get(id);
-    if(!old) emit('Controller',{id,connected:true});
-    const axes=Array.from(pad.axes).slice(0,4).map(v=>Math.fround(Math.max(-1,Math.min(1,v))));
-    const buttons=Array.from(pad.buttons).slice(0,17).map(b=>Math.fround(Math.max(0,Math.min(1,b.value))));
-    axes.forEach((value,index)=>{if(value!==(old?.axes[index]??0))emit('Axis',{id,index,value});});
-    buttons.forEach((value,index)=>{if(value!==(old?.buttons[index]??0))emit('PadButton',{id,index,value});});
-    previous.set(id,{axes,buttons});
-  }
-  for(const id of previous.keys())if(!seen.has(id)){previous.delete(id);emit('Controller',{id,connected:false});}
-}
-
 export function connectInput(canvas,emit,audio,fault) {
   const abort=new AbortController(),pads=new Map(),signal=abort.signal;
   const listen=(object,name,callback,options={})=>object.addEventListener(name,callback,{signal,...options});
@@ -180,7 +163,10 @@ export function connectInput(canvas,emit,audio,fault) {
   listen(canvas,'blur',()=>emit('Focus',false));
   listen(window,'blur',()=>{emit('Focus',false);pollPads(pads,[],emit);});
   listen(window,'focus',()=>emit('Focus',document.activeElement===canvas));
-  listen(document,'visibilitychange',()=>emit('Visible',!document.hidden));
+  listen(document,'visibilitychange',()=>{
+    emit('Visible',!document.hidden);
+    if(document.hidden)pollPads(pads,[],emit);
+  });
   listen(document,'pointerlockchange',lock);
   listen(document,'pointerlockerror',()=>fault('PointerLock','Browser denied pointer lock'));
   listen(window,'pagehide',()=>emit('Close'));
@@ -188,7 +174,7 @@ export function connectInput(canvas,emit,audio,fault) {
   observer.observe(canvas);canvas.focus({preventScroll:true});resize();lock();emit('Visible',!document.hidden);
   let padEnabled=true;
   return {
-    poll(){if(padEnabled && document.hasFocus() && !document.hidden)try{pollPads(pads,navigator.getGamepads?.()??[],emit);}catch(e){padEnabled=false;fault('Gamepad',e.message);}},
+    poll(){if(padEnabled && document.hasFocus() && !document.hidden)try{pollPads(pads,navigator.getGamepads?.()??[],emit);}catch(e){padEnabled=false;pollPads(pads,[],emit);fault('Gamepad',e.message);}},
     close(){abort.abort();observer.disconnect();if(document.pointerLockElement===canvas)document.exitPointerLock();canvas.style.cursor='';},
   };
 }

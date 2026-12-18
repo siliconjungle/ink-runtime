@@ -451,7 +451,8 @@ words for device reconstruction, bound uploads and storage, handle PCM16 WAV
 and expose ordered input including controller events. A WebGPU draw waits for completion after two outstanding frames. An
 empty submission after a short delay lets polling queues report progress. Only
 the original completion retires the frames. Run the deterministic queue tests
-with `node --test tests/application-queue.mjs`.
+and controller checks with
+`node --test tests/application-queue.mjs tests/application-gamepad.mjs`.
 
 The generated feature `application-proof` adds tests for upload retirement,
 controller transitions and physical adapter classification. It also adds
@@ -461,7 +462,14 @@ redraw, state preservation and continued presentation. `--check-gpu-any`
 allows a software adapter. `--check-audio` mixes two voices on a live stream,
 submits silence and tests a reopen after an injected error.
 `--check-controller MS` tests mapping, normalized samples and simulated focus.
-`--check-controller-motion MS` also requires a physical button and stick cycle.
+`--check-controller-motion MS` also requires a full button and stick cycle.
+`--check-controller-fixture MS` verifies all 52 ordered transitions in the
+[Linux virtual gamepad exercise](https://github.com/siliconjungle/ink-lang/blob/main/docs/application-targets.md#virtual-controller-exercise).
+Browser and desktop agree on four stick axes and 17 button indices. The
+native adapter preserves virtual D-pad events on devices without button
+codes. On Linux, a generic dual-stick controller with paired Z axes and
+no mapped triggers uses those axes for trigger pressure. Explicit mappings
+take precedence.
 Use trusted timed input programs. No sensor values or device identifiers appear
 in these reports. The feature is disabled in ordinary application builds. For examples, the measured limits and
 the distinction between trusted builds and untrusted package execution, see the

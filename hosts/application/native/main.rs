@@ -152,8 +152,8 @@ fn run() -> Result<(), String> {
         #[cfg(feature="application-proof")]
         [mode] if mode=="--check-audio"=>audio::check::run(),
         #[cfg(feature="application-proof")]
-        [mode,ms] if matches!(mode.as_str(),"--check-controller"|"--check-controller-motion")=>
-            input::check::run(ms.parse().map_err(|_|"expected milliseconds")?,mode=="--check-controller-motion"),
+        [mode,ms] if matches!(mode.as_str(),"--check-controller"|"--check-controller-motion"|"--check-controller-fixture")=>
+            input::check::run(ms.parse().map_err(|_|"expected milliseconds")?,mode!="--check-controller",mode=="--check-controller-fixture"),
         #[cfg(feature="application-proof")]
         [mode,backend,file] if matches!(mode.as_str(),"--check-gpu"|"--check-gpu-any")=>
             gpu::check::run(backend,Path::new(file),mode=="--check-gpu"),

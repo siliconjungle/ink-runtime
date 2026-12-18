@@ -28,7 +28,32 @@ fn requires_a_full_cycle() {
     assert_eq!(axis.0, 3);
 }
 
-pub fn run(ms: u64, require_motion: bool) -> Result<(), String> {
+// An opt-in lab pattern checks the public indices, signs, analog triggers
+// and release events across the OS driver. It never logs device samples.
+fn pattern() -> Vec<(&'static str, u64, f64)> {
+    let mut steps = Vec::new();
+    for i in 0..4 {
+        steps.extend([1.0, 0.0, -1.0, 0.0].map(|v| ("Axis", i, v)));
+    }
+    for i in 0..17 {
+        if i == 6 || i == 7 {
+            steps.push(("PadButton", i, 0.5));
+        }
+        steps.extend([1.0, 0.0].map(|v| ("PadButton", i, v)));
+    }
+    steps
+}
+
+#[test]
+fn lab_pattern_covers_each_standard_index() {
+    let steps = pattern();
+    assert_eq!(steps.len(), 52);
+    assert_eq!(steps[16], ("PadButton", 0, 1.));
+    assert_eq!(steps[28], ("PadButton", 6, 0.5));
+    assert_eq!(steps[51], ("PadButton", 16, 0.));
+}
+
+pub fn run(ms: u64, require_motion: bool, fixture: bool) -> Result<(), String> {
     if !(250..=120_000).contains(&ms) {
         return Err("expected 250 to 120000 milliseconds".into());
     }
@@ -43,6 +68,8 @@ pub fn run(ms: u64, require_motion: bool) -> Result<(), String> {
     let started = Instant::now();
     let (mut sequence, mut connected, mut axes, mut buttons, mut last) = (0, 0, 0, 0, 0.0);
     let mut samples = 0;
+    let expected = if fixture { pattern() } else { vec![] };
+    let mut matched = 0;
     let mut movements: BTreeMap<u32, ([Movement; 4], [Movement; 17])> = BTreeMap::new();
     while started.elapsed() < Duration::from_millis(ms) {
         let packet = inputs.packet(sequence, 0.008);
@@ -51,6 +78,21 @@ pub fn run(ms: u64, require_motion: bool) -> Result<(), String> {
                 return Err("controller timestamp regression".into());
             }
             last = e.seconds;
+            if fixture && matches!(e.kind.as_str(), "Axis" | "PadButton") {
+                let index = e.value["index"].as_u64().ok_or("missing control index")?;
+                let level = e.value["value"]
+                    .as_f64()
+                    .ok_or("missing control pressure")?;
+                if !expected.get(matched).is_some_and(|&(name, i, value)| {
+                    e.kind == name && i == index && (value - level).abs() <= 0.03
+                }) {
+                    return Err(format!(
+                        "virtual controller pattern mismatch at step {}",
+                        matched + 1
+                    ));
+                }
+                matched += 1;
+            }
             match e.kind.as_str() {
                 "Controller" if e.value["connected"] == true => connected += 1,
                 "Axis" => axes += 1,
@@ -109,6 +151,17 @@ pub fn run(ms: u64, require_motion: bool) -> Result<(), String> {
     if samples == 0 || mapped == 0 || connected == 0 {
         return Err("no connected gamepad with a mapped stick and primary button".into());
     }
+    if fixture
+        && (matched != expected.len()
+            || connected != 1
+            || mapped != 1
+            || axis_cycles != 4
+            || button_cycles != 17)
+    {
+        return Err(format!(
+            "incomplete virtual controller pattern, matched {matched} steps"
+        ));
+    }
     let before = inputs.previous.len();
     if before == 0 {
         return Err("gamepad disconnected during sampling".into());
@@ -133,7 +186,7 @@ pub fn run(ms: u64, require_motion: bool) -> Result<(), String> {
         json!({"format":"ink-controller-check-v1","elapsed_ms":started.elapsed().as_millis(),
         "connected":connected,"mapped":mapped,"samples":samples,"axis_changes":axes,"button_changes":buttons,
         "focus_cycle":true,"input_steps":sequence,"axis_cycles":axis_cycles,"button_cycles":button_cycles,
-        "motion_required":require_motion,"controllers_with_both":cycles})
+        "motion_required":require_motion,"controllers_with_both":cycles,"fixture_steps":matched})
     );
     if require_motion && cycles == 0 {
         return Err("expected a full stick and button cycle on the same controller".into());
