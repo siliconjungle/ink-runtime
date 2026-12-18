@@ -1,0 +1,36 @@
+[package]
+name = "compiled-state"
+edition = "2021"
+version = "0.1.0"
+publish = false
+autobins = false
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "ink-application"
+path = "src/main.rs"
+
+[dependencies]
+num-bigint = "=0.4.8"
+sha2 = "=0.10.9"
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+wgpu = "=30.0.1"
+winit = "0.30"
+pollster = "0.4"
+cpal = "0.16"
+gilrs = "0.11"
+directories = "6"
+fs2 = "0.4"
+
+[features]
+application-proof = ["wgpu/counters"]
+vulkan-portability = ["wgpu/vulkan-portability"]
+
+[workspace]
+
+[profile.release]
+codegen-units = 16
+opt-level = 2

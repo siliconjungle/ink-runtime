@@ -1,0 +1,448 @@
+//! Present and replay share the same pipelines, retained source words and loss path.
+use crate::{
+    assets, manifest,
+    render::{RenderBindings, RenderFrame},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use wgpu::{util::DeviceExt, BufferUsages, TextureFormat};
+use winit::window::Window;
+
+fn dimensions() -> [u32; 2] {
+    let size = &manifest()["render_size"];
+    [
+        size["width"].as_u64().unwrap() as u32,
+        size["height"].as_u64().unwrap() as u32,
+    ]
+}
+
+struct Display {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    blit: wgpu::util::TextureBlitter,
+    visible: bool,
+}
+impl Display {
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.visible = width != 0 && height != 0;
+        if !self.visible {
+            return;
+        }
+        let limit = device.limits().max_texture_dimension_2d;
+        self.config.width = width.min(limit);
+        self.config.height = height.min(limit);
+        self.surface.configure(device, &self.config);
+    }
+    fn acquire(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        use wgpu::CurrentSurfaceTexture::*;
+        if !self.visible {
+            return Ok(None);
+        }
+        match self.surface.get_current_texture() {
+            Success(t) | Suboptimal(t) => Ok(Some(t)),
+            Timeout | Occluded => Ok(None),
+            Outdated => {
+                self.surface.configure(device, &self.config);
+                Ok(None)
+            }
+            Lost | Validation => Err("application surface lost".into()),
+        }
+    }
+}
+struct Graphics {
+    frame: RenderFrame,
+    bindings: RenderBindings,
+    buffers: BTreeMap<String, wgpu::Buffer>,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    display: Option<Display>,
+    submissions: VecDeque<wgpu::SubmissionIndex>,
+    lost: Arc<AtomicBool>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    _instance: wgpu::Instance,
+}
+impl Graphics {
+    fn new(window: Option<&Arc<Window>>, words: &assets::Words) -> Result<Self, String> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = window
+            .map(|win| instance.create_surface(win.clone()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: surface.as_ref(),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("graphics adapter: {e}"))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| e.to_string())?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let signal = lost.clone();
+        device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
+        let signal = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e| {
+            eprintln!("Ink graphics error: {e}");
+            signal.store(true, Ordering::Release);
+        }));
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let [width, height] = dimensions();
+        let frame = RenderFrame::new(&device, TextureFormat::Rgba8Unorm, [width, height], &[])?;
+        let mut buffers = BTreeMap::new();
+        for (name, source) in words {
+            buffers.insert(
+                name.clone(),
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(name),
+                    contents: &encode(source),
+                    usage: BufferUsages::STORAGE
+                        | BufferUsages::UNIFORM
+                        | BufferUsages::COPY_SRC
+                        | BufferUsages::COPY_DST,
+                }),
+            );
+        }
+        let refs = buffers
+            .iter()
+            .map(|(name, b)| (name.as_str(), b))
+            .collect::<Vec<_>>();
+        let bindings = frame.bind(&device, &refs)?;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ink rendered frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let display = if let (Some(surface), Some(win)) = (surface, window) {
+            let size = win.inner_size();
+            let mut config = surface
+                .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+                .ok_or("unsupported display")?;
+            let caps = surface.get_capabilities(&adapter);
+            config.format = caps
+                .formats
+                .into_iter()
+                .find(|f| matches!(f, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm))
+                .ok_or("display lacks an unorm format")?;
+            config.present_mode = wgpu::PresentMode::AutoVsync;
+            let blit = wgpu::util::TextureBlitterBuilder::new(&device, config.format)
+                .sample_type(wgpu::FilterMode::Nearest)
+                .build();
+            let mut output = Display {
+                surface,
+                config,
+                blit,
+                visible: true,
+            };
+            output.resize(&device, size.width, size.height);
+            Some(output)
+        } else {
+            None
+        };
+        let oom = pollster::block_on(allocation.pop());
+        let invalid = pollster::block_on(validation.pop());
+        if let Some(e) = oom.or(invalid) {
+            return Err(format!("application pipeline: {e}"));
+        }
+        Ok(Self {
+            frame,
+            bindings,
+            buffers,
+            texture,
+            view,
+            display,
+            submissions: VecDeque::new(),
+            lost,
+            device,
+            queue,
+            _instance: instance,
+        })
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.lost.load(Ordering::Acquire) {
+            Err("graphics device lost".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn wait(&self, submission_index: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index,
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .map_err(|e| e.to_string())?;
+        self.check()
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        self.wait(None)?;
+        self.submissions.clear();
+        Ok(())
+    }
+    fn draw(
+        &mut self,
+        words: &assets::Words,
+        dirty: &BTreeSet<String>,
+        present: bool,
+    ) -> Result<(), String> {
+        self.check()?;
+        if self.submissions.len() >= 2 {
+            let previous = self.submissions.pop_front();
+            self.wait(previous)?;
+        }
+        for name in dirty {
+            self.queue
+                .write_buffer(&self.buffers[name], 0, &encode(&words[name]));
+        }
+        if !present {
+            if !dirty.is_empty() {
+                self.queue.submit([]);
+            }
+            return self.finish();
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.frame
+            .draw(&mut encoder, &self.view, &self.bindings, |name| {
+                words[name][0]
+            });
+        let mut drawable = None;
+        if let Some(screen) = &mut self.display {
+            drawable = screen.acquire(&self.device)?;
+            if let Some(dst) = &drawable {
+                screen.blit.copy(
+                    &self.device,
+                    &mut encoder,
+                    &self.view,
+                    &dst.texture.create_view(&Default::default()),
+                );
+            }
+        }
+        self.submissions
+            .push_back(self.queue.submit([encoder.finish()]));
+        if let Some(t) = drawable {
+            self.queue.present(t);
+        }
+        self.check()
+    }
+    fn pixels(&mut self) -> Result<Vec<u8>, String> {
+        let [width, height] = dimensions();
+        let pitch = (width * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Ink frame readback"),
+            size: u64::from(pitch) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(height),
+                },
+            },
+            self.texture.size(),
+        );
+        let serial = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.wait(Some(serial))?;
+        self.submissions.clear();
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let mapped = buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?;
+        let mut result = Vec::with_capacity((width * height * 4) as usize);
+        for row in mapped.chunks_exact(pitch as usize) {
+            result.extend_from_slice(&row[..width as usize * 4]);
+        }
+        drop(mapped);
+        buf.unmap();
+        Ok(result)
+    }
+}
+fn encode(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+pub struct Renderer {
+    host: Graphics,
+    window: Option<Arc<Window>>,
+    words: assets::Words,
+    dirty: BTreeSet<String>,
+    draws: Vec<(u64, u64, Option<&'static str>)>,
+}
+impl Renderer {
+    pub fn new(window: Option<Arc<Window>>) -> Result<Self, String> {
+        let words = assets::buffers()?;
+        let host = Graphics::new(window.as_ref(), &words)?;
+        let frame = &manifest()["frame"];
+        let mut draws = vec![];
+        for f in std::iter::once(frame).chain(frame.get("fallback")) {
+            for p in f["passes"].as_array().unwrap() {
+                let d = &p["draw"];
+                draws.push((
+                    d["vertices"].as_u64().unwrap(),
+                    d["instances"].as_u64().unwrap(),
+                    d["packed_count"].as_str(),
+                ));
+            }
+        }
+        Ok(Self {
+            host,
+            window,
+            words,
+            dirty: BTreeSet::new(),
+            draws,
+        })
+    }
+    pub fn info(&self) -> Value {
+        let adapter = self.host.device.adapter_info();
+        json!({"name":adapter.name,"backend":format!("{:?}",adapter.backend),"device_type":format!("{:?}",adapter.device_type)})
+    }
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if let Some(display) = &mut self.host.display {
+            display.resize(&self.host.device, width, height);
+        }
+    }
+    pub fn upload(&mut self, name: &str, values: &[u32]) -> Result<(), String> {
+        let target = self
+            .words
+            .get_mut(name)
+            .ok_or_else(|| format!("unknown buffer {name}"))?;
+        let prefix = target
+            .get_mut(..values.len())
+            .ok_or("upload exceeds declared buffer")?;
+        prefix.copy_from_slice(values);
+        self.dirty.insert(name.to_owned());
+        Ok(())
+    }
+    pub fn submit(&mut self, present: bool) -> Result<(), String> {
+        if present {
+            for (vertices, instances, source) in &self.draws {
+                let count = source
+                    .map(|name| self.words[name][0] as u64)
+                    .unwrap_or(*instances);
+                if vertices * count > 67_108_864 {
+                    return Err("application draw exceeds vertex budget".into());
+                }
+            }
+        }
+        self.host.draw(&self.words, &self.dirty, present)?;
+        self.dirty.clear();
+        Ok(())
+    }
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.host.finish()
+    }
+    pub fn pixels(&mut self) -> Result<Vec<u8>, String> {
+        self.host.pixels()
+    }
+    pub fn recover(&mut self) -> Result<(), String> {
+        self.host = Graphics::new(self.window.as_ref(), &self.words)?;
+        self.dirty.clear();
+        Ok(())
+    }
+    pub fn simulate_loss(&mut self) -> Result<(), String> {
+        self.host.finish()?;
+        self.host.device.destroy();
+        self.recover()
+    }
+}
+
+/// Run on a native adapter with an application that declares a nonempty buffer.
+/// Keep a small unsubmitted queue as a negative control. The counters must
+/// observe that queue before the normal skipped-frame path can pass.
+#[cfg(all(test, feature = "application-proof"))]
+#[test]
+fn skipped_uploads_retire_and_preserve_buffer() -> Result<(), String> {
+    let mut app = Renderer::new(None)?;
+    let name = app
+        .words
+        .iter()
+        .find(|(_, v)| !v.is_empty())
+        .ok_or("proof fixture requires a bound buffer")?
+        .0
+        .clone();
+    app.submit(false)?;
+    let live = |app: &Renderer| app.host.device.get_internal_counters().hal.buffers.read();
+    let baseline = live(&app);
+    if baseline <= 0 {
+        return Err("adapter does not expose live buffer counts".into());
+    }
+    for i in 0..8u32 {
+        app.host
+            .queue
+            .write_buffer(&app.host.buffers[&name], 0, &i.to_le_bytes());
+    }
+    let pending = live(&app);
+    if pending <= baseline {
+        return Err("negative control did not retain upload buffers".into());
+    }
+    app.host.queue.submit([]);
+    app.finish()?;
+    let retired = live(&app);
+    if retired >= pending {
+        return Err("negative control did not retire".into());
+    }
+    for i in 0..128u32 {
+        app.upload(&name, &[0xc0ffee00 | i])?;
+        app.submit(false)?;
+        if live(&app) > retired {
+            return Err(format!("skipped upload {i} retained staging memory"));
+        }
+    }
+    let bytes = encode(&app.words[&name]);
+    let size = bytes.len() as u64;
+    let gpu = &app.host;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("application skipped upload check"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&gpu.buffers[&name], 0, &readback, 0, size);
+    let index = gpu.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    gpu.wait(Some(index))?;
+    rx.recv_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if readback.get_mapped_range(..).map_err(|e| e.to_string())?[..] != bytes {
+        return Err("final upload readback differs".into());
+    }
+    readback.unmap();
+    Ok(())
+}

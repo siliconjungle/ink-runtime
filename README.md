@@ -431,3 +431,25 @@ proportional port distributions even when aggregate feature totals coincide.
 Metadata replies are detached; browser reuse shares the existing bounded
 8 MB / 256-entry decision cache. This does not complete cold/warm preparation
 accounting or establish comparable full-lifecycle costs automatically.
+
+## Application hosts
+
+`application` assembles generic bindings for trusted applications from the
+distribution's `ink build-app` command. The compiler checks the entries, shader
+graph and assets before invoking the runtime. The generated native project
+carries its own dependency lock. A browser build uses ES modules and either
+JavaScript state or an explicitly selected Rust-Wasm state machine.
+
+The host delivers committed outbox entries before the corresponding commands.
+Consumers that save or forward events should deduplicate by application,
+commit and position. A declined delivery can be retried without a second model
+step. External effects and in-memory pending commands have separate durability
+from the state checkpoint.
+
+The browser and native adapters live in `hosts/application`. They retain buffer
+words for device reconstruction, bound uploads and storage, handle PCM16 WAV
+and expose ordered input including controller events. The generated feature
+`application-proof` adds a hardware regression test for skipped presentation.
+Run it on a fixture with a bound buffer. For examples, the measured limits and
+the distinction between trusted builds and untrusted package execution, see the
+[application host guide](https://github.com/siliconjungle/ink-lang/blob/main/docs/applications.md).

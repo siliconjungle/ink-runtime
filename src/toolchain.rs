@@ -1,7 +1,7 @@
 //! Physical toolchain invocation belongs to execution orchestration.
 use ink_core::LangResult;
 use std::{path::Path, process::Command};
-fn target_dir(project:&Path)->LangResult<(std::path::PathBuf,Option<std::fs::File>)> {
+pub(crate) fn target_dir(project:&Path)->LangResult<(std::path::PathBuf,Option<std::fs::File>)> {
     if let Some(path)=std::env::var_os("INK_COMPILED_TARGET_DIR") {
         let path=std::path::PathBuf::from(path);
         std::fs::create_dir_all(&path).map_err(|e|e.to_string())?;
@@ -16,7 +16,7 @@ fn target_dir(project:&Path)->LangResult<(std::path::PathBuf,Option<std::fs::Fil
 /// Every wasm32 build enables 128-bit SIMD so vectorised loops use it. All
 /// current engines support it (Chrome 91, Firefox 89, Safari 16.4, Node 16.4).
 /// RUSTFLAGS in the environment still overrides this, as Cargo documents.
-fn wasm_features(command: &mut Command) {
+pub(crate) fn wasm_features(command: &mut Command) {
     command.arg("--config").arg(format!(
         "target.{}.rustflags=[\"-C\",\"target-feature=+simd128\"]",
         ink_lowering_wasm::RUST_TARGET
@@ -25,7 +25,7 @@ fn wasm_features(command: &mut Command) {
 /// With INK_WASM_OPT naming binaryen's wasm-opt, optimise a built module in
 /// place. Opt-in, so a module's bytes never depend on what happens to be
 /// installed. Fails the build if wasm-opt does.
-fn optimise_wasm(module: &Path) -> LangResult<()> {
+pub(crate) fn optimise_wasm(module: &Path) -> LangResult<()> {
     let Some(tool) = std::env::var_os("INK_WASM_OPT") else { return Ok(()) };
     let optimised = module.with_extension("opt.wasm");
     let result = Command::new(&tool)

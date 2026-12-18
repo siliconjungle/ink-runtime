@@ -1,0 +1,179 @@
+//! Static trusted application hosts. Both virtual machines and the native state
+//! producer use the same public sum layout and acknowledge committed events.
+use super::{put, toolchain};
+use ink_core::LangResult;
+use std::{fs, path::Path, process::Command};
+#[path = "../hosts/application/native/pcm.rs"]
+mod pcm;
+pub fn validate_audio(bytes: &[u8]) -> LangResult<()> {
+    pcm::read(bytes).map(|_| ())
+}
+
+pub fn emit_web(web: &Path) -> LangResult<()> {
+    macro_rules! copy {($($name:literal),*)=>{$(put(web,$name,include_str!(concat!("../hosts/application/web/",$name)))?;)*}}
+    copy!(
+        "index.html",
+        "application.mjs",
+        "model-host.mjs",
+        "platform.mjs",
+        "assets.mjs",
+        "device.mjs",
+        "gl.mjs"
+    );
+    Ok(())
+}
+
+fn build(project: &Path, cargo: &str, wasm: bool, output: &Path) -> LangResult<()> {
+    let (target, _lock) = toolchain::target_dir(project)?;
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "--release", "--locked", "--manifest-path"])
+        .arg(project.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target);
+    if wasm {
+        cmd.args(["--lib", "--target", "wasm32-unknown-unknown"]);
+        toolchain::wasm_features(&mut cmd);
+    } else {
+        cmd.args(["--bin", "ink-application"]);
+    }
+    let result = cmd
+        .output()
+        .map_err(|e| format!("application toolchain {cargo}: {e}"))?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+    }
+    let file = if wasm {
+        target.join("wasm32-unknown-unknown/release/compiled_state.wasm")
+    } else {
+        target.join(format!(
+            "release/ink-application{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    };
+    fs::copy(file, output).map_err(|e| e.to_string())?;
+    if wasm {
+        toolchain::optimise_wasm(output)?;
+    }
+    if target == project.join("target") {
+        fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+pub fn emit_wasm(project: &Path, web: &Path, cargo: &str) -> LangResult<()> {
+    put(
+        project,
+        "Cargo.lock",
+        include_str!("../hosts/application/wasm.lock"),
+    )?;
+    put(web, "state-wasm.mjs", super::STATE_WASM_HOST)?;
+    build(project, cargo, true, &web.join("model.wasm"))
+}
+pub fn emit_native(out: &Path, step: &str, timed: bool, cargo: &str) -> LangResult<()> {
+    if step.is_empty() || !step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("invalid application step name".into());
+    }
+    let project = out.join("native");
+    let src = project.join("src");
+    let bin = out.join("bin");
+    fs::create_dir(&bin).map_err(|e| e.to_string())?;
+    macro_rules! copy {($($name:literal),*)=>{$(put(&src,$name,include_str!(concat!("../hosts/application/native/",$name)))?;)*}}
+    copy!(
+        "main.rs",
+        "model.rs",
+        "gpu.rs",
+        "input.rs",
+        "storage.rs",
+        "pcm.rs",
+        "audio.rs",
+        "desktop.rs",
+        "assets.rs"
+    );
+    for name in ["render.rs", "schema.rs", "frame.json", "shader.wgsl"] {
+        fs::copy(out.join("render").join(name), src.join(name)).map_err(|e| e.to_string())?;
+    }
+    put(
+        &project,
+        "Cargo.toml",
+        include_str!("../hosts/application/native/Cargo.template.toml"),
+    )?;
+    put(
+        &project,
+        "Cargo.lock",
+        include_str!("../hosts/application/native/Cargo.lock"),
+    )?;
+    let descriptor = fs::read(out.join("app.json")).map_err(|e| e.to_string())?;
+    let data: serde_json::Value = serde_json::from_slice(&descriptor).map_err(|e| e.to_string())?;
+    let mut assets = String::from("pub const FILES:&[(&str,&[u8])]=&[\n");
+    for asset in data["assets"].as_array().ok_or("invalid assets")? {
+        let hash = asset["sha256"].as_str().ok_or("invalid asset")?;
+        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid asset sha256".into());
+        }
+        assets.push_str(&format!(
+            "({hash:?},include_bytes!(\"../../assets/{hash}\")),\n"
+        ));
+    }
+    let input = if timed { "TimedInput" } else { "Input" };
+    assets.push_str(&format!("];\npub const TIMED:bool={timed};\nuse compiled_state::ink_types::m_Ink::m_Application as app;
+pub fn invoke(model:&mut compiled_state::State,sequence:u32,dt:f32,events:&[serde_json::Value])->Result<compiled_state::Outcome<app::l_Output>,String>{{
+let input=app::l_{input}{{l_sequence:sequence,l_dt:dt,l_events:events.iter().map(compiled_state::Wire::from_json).collect::<Result<Vec<_>,_>>()?}};
+model.invoke_l_{step}(input)
+}}\n"));
+    put(&src, "binding.rs", assets)?;
+    let exe = bin.join(format!("ink-application{}", std::env::consts::EXE_SUFFIX));
+    build(&project, cargo, false, &exe)?;
+    if cfg!(target_os = "macos") {
+        let id = data["id"].as_str().ok_or("invalid id")?;
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("invalid application identifier".into());
+        }
+        let package = bin.join("Ink.app");
+        let contents = package.join("Contents");
+        let dir = contents.join("MacOS");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::copy(&exe, dir.join("ink-application")).map_err(|e| e.to_string())?;
+        put(
+            &contents,
+            "Info.plist",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleExecutable</key><string>ink-application</string>
+<key>CFBundleName</key><string>Ink</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>"#
+            ),
+        )?;
+        let status = Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(package)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("failed to sign local application".into());
+        }
+    }
+    Ok(())
+}
+
+/// The optional typed upload transport uses the existing Wasm registry and the
+/// state action's compiler-supplied Rust entry. It grants no dynamic code access.
+pub fn word_uploads(project: &Path, step: &str) -> LangResult<()> {
+    use std::io::Write;
+    if step.is_empty() || !step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("invalid application step".into());
+    }
+    let adapter =
+        include_str!("../hosts/application/wasm-words.rs.in").replace("INK_APPLICATION_STEP", step);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(project.join("src/lib.rs"))
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{adapter}").map_err(|e| e.to_string())
+}

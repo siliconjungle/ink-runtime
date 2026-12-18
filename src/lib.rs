@@ -345,6 +345,7 @@ pub mod durable;
 pub mod execution;
 pub mod module;
 pub mod toolchain;
+pub mod application;
 
 const NATIVE_STATE_CLI: &str = include_str!("../hosts/native/state-cli.rs");
 

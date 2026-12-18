@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Ink</title>
+<style>
+  :root{color-scheme:dark;background:#101219;color:#e8ebf1;font:15px system-ui}
+  body{margin:0;display:grid;min-height:100dvh;place-items:center}
+  canvas{display:block;max-width:100vw;max-height:100dvh;outline:none;touch-action:none}
+  #error{position:absolute;bottom:1rem;max-width:36rem;line-height:1.5;white-space:pre-wrap}
+</style>
+<canvas id="surface" tabindex="0" aria-label="Ink application"></canvas>
+<output id="error" role="alert"></output>
+<script type="module">
+import manifest from './manifest.mjs';
+import {createApplication} from './application.mjs';
+const surface=document.getElementById('surface');
+surface.style.width=manifest.size.width+'px';
+surface.style.aspectRatio=manifest.size.width+'/'+manifest.size.height;
+const report=error=>document.getElementById('error').textContent=error.message??String(error);
+try{
+  const api=new URL(location).searchParams.get('api')??'auto';
+  await createApplication(surface,{api,onFault:issue=>{if(issue.operation==='Step')report(issue);}});
+}catch(error){report(error);}
+</script>
+</html>

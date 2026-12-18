@@ -1,0 +1,153 @@
+// WebGL2 adapter for the checked frame and Naga GLSL ES 3.00 bindings.
+// Logical row 0 is stored in GL row 0. Flip only the copy to the visible canvas.
+import bundle from './stages.mjs';
+import manifest from './manifest.mjs';
+const rgba=w=>[24,16,8,0].map(s=>((w>>>s)&255)/255);
+export function createGLFrame(gl,width,height,words,budgets={}) {
+  const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),budgets.maxTextureDimension2D??Infinity);
+  const frames=[manifest.frame,manifest.frame.fallback];
+  const frame=frames.find(f=>f && f.textures.every(t=>t.scale*width<=limit && (t.height_scale??t.scale)*height<=limit));
+  if (!frame || width>limit || height>limit) throw new Error('WebGL2 render target limit');
+  const free=[];
+  let closed=false;
+  function own(create,destroy) {
+    const value=create();
+    if (!value) throw new Error('WebGL2 resource allocation failed');
+    free.push(()=>destroy(value));return value;
+  }
+  function close(){if(!closed){closed=true;for(const release of free.reverse())release();}}
+  function check() {
+    if(closed||gl.isContextLost())throw new Error('WebGL2 context unavailable');
+    const code=gl.getError();if(code!==gl.NO_ERROR)throw new Error('WebGL2 error '+code);
+  }
+  function shader(kind,name) {
+    const stage=bundle.stages[name];
+    const out=own(()=>gl.createShader(kind),s=>gl.deleteShader(s));
+    gl.shaderSource(out,stage.source);gl.compileShader(out);
+    if(!gl.getShaderParameter(out,gl.COMPILE_STATUS))throw new Error(name+': '+gl.getShaderInfoLog(out));
+    return out;
+  }
+  try{
+    const textures=new Map(),buffers=new Map();
+    const vao=own(()=>gl.createVertexArray(),v=>gl.deleteVertexArray(v));
+    gl.bindVertexArray(vao);
+    for(const desc of [...frame.textures,{name:'surface',scale:1,format:'Rgba8Unorm'}]) {
+      const fp=desc.format==='Rgba16Float';
+      if(fp&&!gl.getExtension('EXT_color_buffer_float')&&!gl.getExtension('EXT_color_buffer_half_float'))throw new Error('Floating point render targets unavailable');
+      const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
+      gl.bindTexture(gl.TEXTURE_2D,texture);
+      gl.texStorage2D(gl.TEXTURE_2D,1,fp?gl.RGBA16F:gl.RGBA8,width*desc.scale,height*(desc.height_scale??desc.scale));
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+      textures.set(desc.name,{texture,w:width*desc.scale,h:height*(desc.height_scale??desc.scale)});
+    }
+    const storage=new Set(frame.passes.flatMap(p=>p.bindings.filter(b=>b.resource==='ReadOnlyStorage').map(b=>b.source)));
+    const packedWords=new Map();
+    for(const [name,data] of Object.entries(words)){
+      if(storage.has(name)){
+        const w=Math.min(data.length+1,limit),h=Math.ceil((data.length+1)/w);
+        if(h>limit)throw new Error('Word texture exceeds WebGL2 limits');
+        const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
+        gl.bindTexture(gl.TEXTURE_2D,texture);
+        gl.texStorage2D(gl.TEXTURE_2D,1,gl.R32UI,w,h);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        const padded=new Uint32Array(w*h);
+        const update=words=>{
+          if(words.length!==data.length)throw new Error('Storage allocation size changed');
+          padded[0]=data.length;padded.set(words,1);
+          gl.bindTexture(gl.TEXTURE_2D,texture);
+          gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,w,h,gl.RED_INTEGER,gl.UNSIGNED_INT,padded);
+        };
+        update(data);packedWords.set(name,update);
+        textures.set(name,{texture,w,h});
+        continue;
+      }
+      const buffer=own(()=>gl.createBuffer(),v=>gl.deleteBuffer(v));
+      gl.bindBuffer(gl.UNIFORM_BUFFER,buffer);gl.bufferData(gl.UNIFORM_BUFFER,data,gl.DYNAMIC_DRAW);
+      buffers.set(name,buffer);
+    }
+    function framebuffer(targets) {
+      const fb=own(()=>gl.createFramebuffer(),v=>gl.deleteFramebuffer(v));
+      gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+      const attachments=targets.map((target,i)=>{
+        const attachment=gl.COLOR_ATTACHMENT0+i;
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,attachment,gl.TEXTURE_2D,textures.get(target).texture,0);
+        return attachment;
+      });
+      gl.drawBuffers(attachments);
+      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('Unsupported WebGL2 framebuffer');
+      return fb;
+    }
+    const surface=framebuffer(['surface']);
+    const passes=frame.passes.map(p=>{
+      const program=own(()=>gl.createProgram(),v=>gl.deleteProgram(v));
+      gl.attachShader(program,shader(gl.VERTEX_SHADER,p.vertex));
+      gl.attachShader(program,shader(gl.FRAGMENT_SHADER,p.fragment));
+      gl.linkProgram(program);
+      if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw new Error('WebGL2 link: '+gl.getProgramInfoLog(program));
+      gl.useProgram(program);
+      const resources=[];
+      let unit=0,slot=0;
+      for(const stage of [p.vertex,p.fragment])for(const item of bundle.stages[stage].resources){
+        const binding=p.bindings.find(b=>b.slot===item.slot);
+        if(!binding||item.group!==0)throw new Error('Inconsistent WebGL2 binding '+item.name);
+        if(item.kind==='texture') {
+          const location=gl.getUniformLocation(program,item.name);
+          if(location===null) continue;
+          const local=unit++, texture=textures.get(binding.source)?.texture;
+          if(!texture) throw new Error('Unknown WebGL2 texture');
+          gl.uniform1i(location,local);
+          resources.push(()=>{gl.activeTexture(gl.TEXTURE0+local);gl.bindTexture(gl.TEXTURE_2D,texture);});
+        } else {
+          const index=gl.getUniformBlockIndex(program,item.name);
+          if(index===gl.INVALID_INDEX) continue;
+          const local=slot++, source=binding.source;
+          const size=gl.getActiveUniformBlockParameter(program,index,gl.UNIFORM_BLOCK_DATA_SIZE);
+          if(size>words[source].byteLength) throw new Error('WebGL2 uniform block too small: '+source);
+          gl.uniformBlockBinding(program,index,local);
+          resources.push(()=>gl.bindBufferBase(gl.UNIFORM_BUFFER,local,buffers.get(source)));
+        }
+      }
+      const fb=framebuffer(p.attachments.map(a=>a.target));
+      const target=textures.get(p.attachments[0].target);
+      const v=p.viewport;
+      return {p,program,resources,fb,viewport:v?[v.x*width,v.y*height,v.width*width,v.height*height]:[0,0,target.w,target.h]};
+    });
+    gl.disable(gl.DITHER);gl.disable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
+    gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.blendEquation(gl.FUNC_ADD);
+    check();
+    return {close,
+      async flush(){gl.finish();check();},
+      upload(name,data) {
+        if(packedWords.has(name)){packedWords.get(name)(data);check();return;}
+        gl.bindBuffer(gl.UNIFORM_BUFFER,buffers.get(name));
+        gl.bufferSubData(gl.UNIFORM_BUFFER,0,data);
+        check();
+      },
+      async draw(){
+        check();gl.bindVertexArray(vao);
+        for(const {p,program,resources,fb,viewport} of passes) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+          gl.disable(gl.SCISSOR_TEST);
+          for(const [i,attachment] of p.attachments.entries())if(!attachment.load)gl.clearBufferfv(gl.COLOR,i,rgba(attachment.rgba));
+          gl.enable(gl.SCISSOR_TEST);gl.viewport(...viewport);gl.scissor(...viewport);
+          if(p.blend)gl.enable(gl.BLEND);else gl.disable(gl.BLEND);
+          gl.useProgram(program);for(const bind of resources)bind();
+          const count=p.draw.packed_count===null?p.draw.instances:words[p.draw.packed_count][0];
+          gl.drawArraysInstanced(p.topology==='Triangles'?gl.TRIANGLES:gl.TRIANGLE_STRIP,0,p.draw.vertices,count);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+        gl.blitFramebuffer(0,0,width,height,0,height,width,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+        check();
+      },
+      async pixels(){
+        const out=new Uint8Array(width*height*4);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);
+        gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,out);
+        check();return out;
+      },
+    };
+  }catch(e){close();throw e;}
+}

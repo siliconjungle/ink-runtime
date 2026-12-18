@@ -1,0 +1,42 @@
+// Explicit application transport v1. A normal checked invoke produces exactly
+// the same typed result. Only Upload word vectors bypass JSON serialization.
+#[no_mangle]
+pub extern "C" fn ink_application_words_v1(state:u32,input:u32)->u32{
+    state_wasm::invoke_bytes(state,input,|model,bytes|{
+        if bytes.len()>4*1024*1024{return Err("application request exceeds 4 MiB".into())}
+        let value:Json=serde_json::from_slice(bytes).map_err(|e|e.to_string())?;
+        let input=Wire::from_json(&value)?;
+        model.begin_transaction()?;
+        let result=(||->Result<Vec<u8>,String>{
+            let reply=model.invoke_l_INK_APPLICATION_STEP(input)?;
+            if !reply.committed{return Err("uncommitted application step".into())}
+            let mut commands=Vec::with_capacity(reply.result.l_commands.len());
+            let mut uploads=Vec::new();
+            let mut body=Vec::new();
+            for item in reply.result.l_commands{
+                if let Ok(v)=item.l_payload{
+                    let upload=v.l_item0;
+                    let n=upload.l_words.len();
+                    if n>16*1024*1024 || body.len()>64*1024*1024-4*n{
+                        return Err("application word output exceeds 64 MiB".into())
+                    }
+                    uploads.push(json!([commands.len(),upload.l_name,n]));
+                    commands.push(Json::Null);
+                    body.extend(upload.l_words.into_iter().flat_map(u32::to_le_bytes));
+                }else{commands.push(item.to_json());}
+            }
+            let metadata=json!({"schema":1,"version":reply.version,"committed":true,
+                "events":reply.events.iter().map(Event::to_json).collect::<Vec<_>>(),
+                "result":{"commands":commands,"present":reply.result.l_present},"uploads":uploads});
+            let mut out=vec![0u8;4];
+            serde_json::to_writer(&mut out,&metadata).map_err(|e|e.to_string())?;
+            if out.len()+body.len()>64*1024*1024{return Err("application reply exceeds 64 MiB".into())}
+            let header=(out.len() as u32-4).to_le_bytes();
+            out[..4].copy_from_slice(&header);
+            out.extend_from_slice(&body);
+            Ok(out)
+        })();
+        if result.is_ok(){model.commit_transaction()}else{model.rollback_transaction()}
+        result
+    })
+}
