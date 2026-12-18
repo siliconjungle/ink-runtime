@@ -38,6 +38,7 @@ fn build(project: &Path, cargo: &str, wasm: bool, output: &Path) -> LangResult<(
     } else {
         cmd.args(["--bin", "ink-application"]);
     }
+    toolchain::portable_paths(&mut cmd, wasm, None)?;
     let result = cmd
         .output()
         .map_err(|e| format!("application toolchain {cargo}: {e}"))?;

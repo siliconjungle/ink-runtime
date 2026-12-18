@@ -335,7 +335,7 @@ dependencies = [
 [[package]]
 name = "ink-abi"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-abi?rev=7bb09a183799a1ac05e318079b7c6863947bef45#7bb09a183799a1ac05e318079b7c6863947bef45"
+source = "git+https://github.com/siliconjungle/ink-abi?rev=9eadb74b39ecb20a234a2ad5909748c85d92dffe#9eadb74b39ecb20a234a2ad5909748c85d92dffe"
 dependencies = [
  "num-bigint",
  "num-traits",

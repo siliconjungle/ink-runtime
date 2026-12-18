@@ -474,3 +474,13 @@ Use trusted timed input programs. No sensor values or device identifiers appear
 in these reports. The feature is disabled in ordinary application builds. For examples, the measured limits and
 the distinction between trusted builds and untrusted package execution, see the
 [application host guide](https://github.com/siliconjungle/ink-lang/blob/main/docs/applications.md).
+
+## Portable Rust build paths
+
+The generated application, complete-program and GPU fallback builders remap
+Cargo cache paths in Rust diagnostics. Explicit environment rustflags retain
+their precedence. Native complete programs also remap the output parent,
+since the executable can carry inlined locations from its local library.
+Sibling programs can share one dependency cache. Keep the build directories
+and dependencies under host control. Source files, authored strings and debug
+artifacts can contain intentional paths.

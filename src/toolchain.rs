@@ -1,6 +1,9 @@
 //! Physical toolchain invocation belongs to execution orchestration.
 use ink_core::LangResult;
 use std::{path::Path, process::Command};
+mod portable;
+mod remap;
+pub(crate) use portable::configure as portable_paths;
 pub(crate) fn target_dir(project:&Path)->LangResult<(std::path::PathBuf,Option<std::fs::File>)> {
     if let Some(path)=std::env::var_os("INK_COMPILED_TARGET_DIR") {
         let path=std::path::PathBuf::from(path);
@@ -72,6 +75,7 @@ pub fn gpu_cpu_wasm_with_cargo(project: &Path, output: &Path, cargo: &str) -> La
         .arg("--target-dir")
         .arg(&target);
     wasm_features(&mut command);
+    portable_paths(&mut command, true, None)?;
     let result = command.output().map_err(|e| e.to_string())?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned());
@@ -109,6 +113,7 @@ pub fn complete_program_for(dir: &Path, wasm: bool, output: &Path, cargo: &str, 
             native_cpu(&mut command, cpu)?;
         }
     }
+    portable_paths(&mut command, wasm, (!wasm).then_some(dir))?;
     let result = command.output().map_err(|e| format!("{cargo}: {e}"))?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned());
