@@ -1,4 +1,7 @@
 use crate::model::{Event, Input};
+#[cfg(feature = "application-proof")]
+#[path = "controller_check.rs"]
+pub mod check;
 use gilrs::{Axis, Button, Gilrs};
 use serde_json::{json, Value};
 use std::{

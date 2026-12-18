@@ -1,5 +1,8 @@
 //! Bounded PCM mixer. No blocking I/O or heap allocation in the render callback.
 use crate::{assets, pcm};
+#[cfg(feature = "application-proof")]
+#[path = "audio_check.rs"]
+pub mod check;
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, SizedSample,
@@ -129,6 +132,8 @@ pub struct Audio {
     stream: Option<cpal::Stream>,
     mixer: Arc<Mutex<Mixer>>,
     lost: Arc<AtomicBool>,
+    #[cfg(feature = "application-proof")]
+    measurements: Option<Arc<check::Measurements>>,
 }
 impl Audio {
     fn open(&mut self) -> Result<(), String> {
@@ -159,6 +164,8 @@ impl Audio {
         config: &cpal::StreamConfig,
     ) -> Result<cpal::Stream, String> {
         let mixer = self.mixer.clone();
+        #[cfg(feature = "application-proof")]
+        let measurements = self.measurements.clone();
         let lost = self.lost.clone();
         let channels = config.channels as usize;
         let rate = config.sample_rate.0;
@@ -168,11 +175,19 @@ impl Audio {
         device
             .build_output_stream(
                 config,
-                move |data: &mut [T], _| {
+                move |data: &mut [T], _info| {
                     if let Ok(mut mixer) = mixer.try_lock() {
                         mixer.mix(data, rate, channels);
                     } else {
                         data.fill(T::from_sample(0.0));
+                    }
+                    #[cfg(feature = "application-proof")]
+                    if let Some(observer) = &measurements {
+                        let silent = T::from_sample(0.0);
+                        let signal = data.iter().any(|x| *x != silent);
+                        // Silence is written before any instrumentation.
+                        data.fill(silent);
+                        observer.note(rate, channels, data.len(), signal, _info);
                     }
                 },
                 move |_| lost.store(true, Ordering::Release),

@@ -139,7 +139,9 @@ fn benchmark(file: &Path, count: usize, graphics: bool) -> Result<(), String> {
     println!(
         "{}",
         json!({"schema":1,"init_ms":init,"adapter":renderer.as_ref().map(Renderer::info),"frames":count,"elapsed_ms":elapsed,
-        "throughput_ms":elapsed/count as f64,"p50_ms":samples[count/2],"p95_ms":samples[count*95/100],"final_state":digest})
+        "fixture":manifest()["id"],"core":manifest()["core_sha256"],"shader":manifest()["shader_sha256"],
+        "throughput_ms":elapsed/count as f64,"p50_ms":samples[count/2],"p95_ms":samples[count*95/100],
+        "p99_ms":samples[count*99/100],"max_ms":samples[count-1],"final_state":digest})
     );
     Ok(())
 }
@@ -147,6 +149,14 @@ fn run() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice(){
         []=>desktop::run(None),
+        #[cfg(feature="application-proof")]
+        [mode] if mode=="--check-audio"=>audio::check::run(),
+        #[cfg(feature="application-proof")]
+        [mode,ms] if matches!(mode.as_str(),"--check-controller"|"--check-controller-motion")=>
+            input::check::run(ms.parse().map_err(|_|"expected milliseconds")?,mode=="--check-controller-motion"),
+        #[cfg(feature="application-proof")]
+        [mode,backend,file] if matches!(mode.as_str(),"--check-gpu"|"--check-gpu-any")=>
+            gpu::check::run(backend,Path::new(file),mode=="--check-gpu"),
         [mode,file] if mode=="--window-check"=>desktop::run(Some(load_trace(Path::new(file))?)),
         [mode,file,out] if matches!(mode.as_str(),"--replay"|"--replay-model"|"--replay-recovery")=>replay(Path::new(file),Path::new(out),mode!="--replay-model",mode=="--replay-recovery"),
         [mode,file,n] if matches!(mode.as_str(),"--benchmark"|"--benchmark-model")=>benchmark(Path::new(file),n.parse().map_err(|_|"expected frame count")?,mode=="--benchmark"),

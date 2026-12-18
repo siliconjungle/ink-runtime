@@ -1,4 +1,5 @@
 import manifest from './manifest.mjs';
+import {drain} from './queue.mjs';
 import {createRenderFrame} from './render.mjs';
 import {createGLFrame} from './gl.mjs';
 import {sourceWords} from './assets.mjs';
@@ -40,7 +41,7 @@ async function gpuFrame(canvas,words,adapter,notify) {
     if(!context) throw new Error('WebGPU canvas context unavailable');
     context.configure({device,format,alphaMode:'opaque',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST});
     let outstanding=0,pendingWrites=true;
-    async function flush() {if(outstanding||pendingWrites){await device.queue.onSubmittedWorkDone();outstanding=0;pendingWrites=false;}}
+    async function flush() {if(outstanding||pendingWrites){await drain(device.queue,()=>closed);outstanding=0;pendingWrites=false;}}
     return {close,device,flush,
       upload(name,words) {device.queue.writeBuffer(buffers[name],0,words);pendingWrites=true;},
       async draw(){

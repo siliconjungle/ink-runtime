@@ -18,6 +18,7 @@ pub fn emit_web(web: &Path) -> LangResult<()> {
         "platform.mjs",
         "assets.mjs",
         "device.mjs",
+        "queue.mjs",
         "gl.mjs"
     );
     Ok(())
@@ -85,6 +86,9 @@ pub fn emit_native(out: &Path, step: &str, timed: bool, cargo: &str) -> LangResu
         "storage.rs",
         "pcm.rs",
         "audio.rs",
+        "audio_check.rs",
+        "controller_check.rs",
+        "gpu_check.rs",
         "desktop.rs",
         "assets.rs"
     );

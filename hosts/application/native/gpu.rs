@@ -56,6 +56,9 @@ impl Display {
         }
     }
 }
+#[cfg(feature = "application-proof")]
+#[path = "gpu_check.rs"]
+pub mod check;
 struct Graphics {
     frame: RenderFrame,
     bindings: RenderBindings,

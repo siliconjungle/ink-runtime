@@ -448,8 +448,21 @@ from the state checkpoint.
 
 The browser and native adapters live in `hosts/application`. They retain buffer
 words for device reconstruction, bound uploads and storage, handle PCM16 WAV
-and expose ordered input including controller events. The generated feature
-`application-proof` adds a hardware regression test for skipped presentation.
-Run it on a fixture with a bound buffer. For examples, the measured limits and
+and expose ordered input including controller events. A WebGPU draw waits for completion after two outstanding frames. An
+empty submission after a short delay lets polling queues report progress. Only
+the original completion retires the frames. Run the deterministic queue tests
+with `node --test tests/application-queue.mjs`.
+
+The generated feature `application-proof` adds tests for upload retirement,
+controller transitions and physical adapter classification. It also adds
+opt-in executable checks. `--check-gpu metal|vulkan|dx12 TRACE` requires a
+reported integrated or discrete adapter and observes actual loss notification,
+redraw, state preservation and continued presentation. `--check-gpu-any`
+allows a software adapter. `--check-audio` mixes two voices on a live stream,
+submits silence and tests a reopen after an injected error.
+`--check-controller MS` tests mapping, normalized samples and simulated focus.
+`--check-controller-motion MS` also requires a physical button and stick cycle.
+Use trusted timed input programs. No sensor values or device identifiers appear
+in these reports. The feature is disabled in ordinary application builds. For examples, the measured limits and
 the distinction between trusted builds and untrusted package execution, see the
 [application host guide](https://github.com/siliconjungle/ink-lang/blob/main/docs/applications.md).
