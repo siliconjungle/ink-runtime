@@ -144,9 +144,19 @@ export function connectInput(canvas,emit,audio,fault) {
   const resize=()=>emit('Resize',{width:Math.round(canvas.clientWidth),height:Math.round(canvas.clientHeight)});
   const lock=()=>emit('PointerLocked',document.pointerLockElement===canvas);
   const unlockAudio=()=>audio.resume().catch(e=>fault('Audio',e.message));
-  listen(canvas,'pointerdown',e=>{canvas.focus({preventScroll:true});unlockAudio();if(document.pointerLockElement!==canvas)try{canvas.setPointerCapture(e.pointerId);}catch{}
-    emit('Button',{button:e.button,down:true});});
-  listen(canvas,'pointerup',e=>emit('Button',{button:e.button,down:false}));
+  const button=(e,down)=>{
+    // A tap can start or end without a corresponding pointermove. Preserve the
+    // motion stream while giving each button edge its current logical position.
+    if(document.pointerLockElement!==canvas)
+      emit('Pointer',{position:{Some:position(e)},delta:{x:0,y:0}});
+    emit('Button',{button:e.button,down});
+  };
+  listen(canvas,'pointerdown',e=>{
+    canvas.focus({preventScroll:true});unlockAudio();
+    if(document.pointerLockElement!==canvas)try{canvas.setPointerCapture(e.pointerId);}catch{}
+    button(e,true);
+  });
+  listen(canvas,'pointerup',e=>button(e,false));
   listen(canvas,'pointercancel',()=>emit('Focus',false));
   listen(canvas,'pointermove',e=>emit('Pointer',{position:document.pointerLockElement===canvas?{None:null}:{Some:position(e)},delta:{x:e.movementX,y:e.movementY}}));
   listen(canvas,'wheel',e=>{e.preventDefault();emit('Wheel',{x:e.deltaX,y:e.deltaY,mode:e.deltaMode});},{passive:false});
