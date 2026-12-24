@@ -2,6 +2,19 @@
 // this evictable byte cache so a device can be reconstructed after loss.
 import manifest from './manifest.mjs';
 const CHUNK=65536;
+const renderWords=Symbol('render words');
+const littleEndian=new Uint8Array(new Uint32Array([1]).buffer)[0]===1;
+function decodeWords(bytes,exclusive=false) {
+  if(bytes.byteLength%4!==0)throw new Error('Unaligned application buffer');
+  if(littleEndian && bytes.byteOffset%4===0){
+    const words=new Uint32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4);
+    return exclusive?words:words.slice();
+  }
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const words=new Uint32Array(bytes.byteLength/4);
+  for(let i=0;i<words.length;i++)words[i]=view.getUint32(i*4,true);
+  return words;
+}
 export async function digest(bytes) {
   const result = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(result), x=>x.toString(16).padStart(2,'0')).join('');
@@ -68,17 +81,34 @@ export class AssetStore {
     this.#retain(file.name,bytes,epoch);
     return all?bytes:bytes.slice(first,end);
   }
-  async acquire(name,kind) {
+  acquire(name,kind) {return this.#read(name,kind,false);}
+  [renderWords](name) {return this.#read(name,'buffer',true);}
+  async #read(name,kind,render) {
     const file=this.info(name,kind);
+    const epoch=this.#epoch.get(name);
+    let job=this.#inflight.get(name);
+    // A reader can arrive after #range retained the bytes, but before
+    // the original waiter resumes. Mark it even on a cache hit.
+    if(job)job.shared=true;
     let bytes=this.#cache.get(name);
-    if(bytes) {this.#cache.delete(name);this.#cache.set(name,bytes);return bytes;}
-    if(!this.#inflight.has(name)) {
-      const task=this.#range(file,0,file.size,true);
-      this.#inflight.set(name,task);
-      const clear=()=>{if(this.#inflight.get(name)===task)this.#inflight.delete(name);};
-      task.then(clear,clear);
+    if(bytes) {
+      this.#cache.delete(name);
+      this.#cache.set(name,bytes);
+    } else {
+      if(!job){
+        job={task:this.#range(file,0,file.size,true),shared:false};
+        this.#inflight.set(name,job);
+      }
+      try{bytes=await job.task;}
+      finally{if(this.#inflight.get(name)===job)this.#inflight.delete(name);}
     }
-    return this.#inflight.get(name);
+    if(!render)return bytes;
+    // bounded() allocated a private, exact-sized buffer. Adopt it only
+    // after verification and eviction, before another caller can see it.
+    // Cached or concurrently acquired data may still have a writer.
+    const current=this.#epoch.get(name)===epoch;
+    if(current)this.release(name);
+    return decodeWords(bytes,current && !!job && !job.shared);
   }
   async stream(name,offset,length) {
     const file=this.info(name);
@@ -103,11 +133,14 @@ export async function sourceWords(store) {
   for(const frame of [manifest.frame,manifest.frame.fallback]) if(frame)
     for(const pass of frame.passes) for(const item of pass.bindings)if(item.resource!=='FloatTexture')used.add(item.source);
   for(const name of used) {
-    const bytes=await store.acquire(name,'buffer');
-    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
-    const data=new Uint32Array(bytes.length/4);
-    for(let i=0;i<data.length;i++)data[i]=view.getUint32(i*4,true);
-    words[name]=data;store.release(name);
+    if(Object.getPrototypeOf(store)===AssetStore.prototype && store.acquire===AssetStore.prototype.acquire &&
+       store.release===AssetStore.prototype.release) {
+      words[name]=await store[renderWords](name);
+    } else {
+      // Injected asset providers retain ownership of their views.
+      words[name]=decodeWords(await store.acquire(name,'buffer'));
+      store.release(name);
+    }
   }
   return words;
 }
