@@ -6,7 +6,13 @@ const rgba=w=>[24,16,8,0].map(s=>((w>>>s)&255)/255);
 export function createGLFrame(gl,width,height,words,budgets={}) {
   const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),budgets.maxTextureDimension2D??Infinity);
   const frames=[manifest.frame,manifest.frame.fallback];
-  const frame=frames.find(f=>f && f.textures.every(t=>t.scale*width<=limit && (t.height_scale??t.scale)*height<=limit));
+  const extent=t=>t.size
+    ? {w:t.size.width,h:t.size.height,kind:'fixed'}
+    : {w:width*t.scale,h:height*(t.height_scale??t.scale),kind:'relative'};
+  const frame=frames.find(f=>f && f.textures.every(t=>{
+    const {w,h}=extent(t);
+    return w<=limit && h<=limit;
+  }));
   if (!frame || width>limit || height>limit) throw new Error('WebGL2 render target limit');
   const free=[];
   let closed=false;
@@ -36,10 +42,11 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       if(fp&&!gl.getExtension('EXT_color_buffer_float')&&!gl.getExtension('EXT_color_buffer_half_float'))throw new Error('Floating point render targets unavailable');
       const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
       gl.bindTexture(gl.TEXTURE_2D,texture);
-      gl.texStorage2D(gl.TEXTURE_2D,1,fp?gl.RGBA16F:gl.RGBA8,width*desc.scale,height*(desc.height_scale??desc.scale));
+      const {w,h,kind}=extent(desc);
+      gl.texStorage2D(gl.TEXTURE_2D,1,fp?gl.RGBA16F:gl.RGBA8,w,h);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-      textures.set(desc.name,{texture,w:width*desc.scale,h:height*(desc.height_scale??desc.scale)});
+      textures.set(desc.name,{texture,w,h,kind});
     }
     const storage=new Set(frame.passes.flatMap(p=>p.bindings.filter(b=>b.resource==='ReadOnlyStorage').map(b=>b.source)));
     const packedWords=new Map();
@@ -67,7 +74,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       gl.bindBuffer(gl.UNIFORM_BUFFER,buffer);gl.bufferData(gl.UNIFORM_BUFFER,data,gl.DYNAMIC_DRAW);
       buffers.set(name,buffer);
     }
-    let depthBuffer;
+    const depthBuffers=new Map();
     function framebuffer(targets,depth='Disabled') {
       const fb=own(()=>gl.createFramebuffer(),v=>gl.deleteFramebuffer(v));
       gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
@@ -77,10 +84,14 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         return attachment;
       });
       if(depth!=='Disabled'){
+        const {w,h,kind}=textures.get(targets[0]);
+        const key=[w,h,kind].join(':');
+        let depthBuffer=depthBuffers.get(key);
         if(!depthBuffer){
           depthBuffer=own(()=>gl.createRenderbuffer(),v=>gl.deleteRenderbuffer(v));
           gl.bindRenderbuffer(gl.RENDERBUFFER,depthBuffer);
-          gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,width,height);
+          gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,w,h);
+          depthBuffers.set(key,depthBuffer);
           gl.bindRenderbuffer(gl.RENDERBUFFER,null);
         }
         gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depthBuffer);
@@ -149,7 +160,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
               gl.clearDepth(1);
               gl.clear(gl.DEPTH_BUFFER_BIT);
             }
-          }else if(depthBuffer)gl.disable(gl.DEPTH_TEST);
+          }else if(depthBuffers.size)gl.disable(gl.DEPTH_TEST);
           for(const [i,attachment] of p.attachments.entries())if(!attachment.load)gl.clearBufferfv(gl.COLOR,i,rgba(attachment.rgba));
           gl.enable(gl.SCISSOR_TEST);gl.viewport(...viewport);gl.scissor(...viewport);
           if(p.blend)gl.enable(gl.BLEND);else gl.disable(gl.BLEND);
@@ -158,7 +169,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
           gl.drawArraysInstanced(p.topology==='Triangles'?gl.TRIANGLES:gl.TRIANGLE_STRIP,0,p.draw.vertices,count);
         }
         gl.disable(gl.SCISSOR_TEST);
-        if(depthBuffer){gl.disable(gl.DEPTH_TEST);gl.depthMask(true);}
+        if(depthBuffers.size){gl.disable(gl.DEPTH_TEST);gl.depthMask(true);}
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
         gl.blitFramebuffer(0,0,width,height,0,height,width,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
         check();
