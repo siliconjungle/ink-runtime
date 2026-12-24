@@ -149,6 +149,9 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       },
       async draw(){
         check();gl.bindVertexArray(vao);
+        // Naga negates clip Y to store logical row zero in GL row zero.
+        // The reflection reverses winding before gl_FrontFacing is read.
+        gl.frontFace(gl.CW);
         for(const {p,program,resources,fb,depth,viewport} of passes) {
           gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
           gl.disable(gl.SCISSOR_TEST);
