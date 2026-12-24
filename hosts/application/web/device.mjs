@@ -1,5 +1,5 @@
 import manifest from './manifest.mjs';
-import {drain} from './queue.mjs';
+import {drain,seedBuffers} from './queue.mjs';
 import {createRenderFrame} from './render.mjs';
 import {createGLFrame} from './gl.mjs';
 import {sourceWords} from './assets.mjs';
@@ -30,8 +30,8 @@ async function gpuFrame(canvas,words,adapter,notify) {
     for (const [name,data] of Object.entries(words)){
       const usage=GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM|GPUBufferUsage.STORAGE;
       buffers[name]=own(device.createBuffer({size:data.byteLength,usage,label:name}));
-      device.queue.writeBuffer(buffers[name],0,data);
     }
+    await seedBuffers(device.queue,buffers,words,()=>closed);
     const bindings=frame.bind(buffers);
     const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC}));
     const view=output.createView();

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {drain} from '../hosts/application/web/queue.mjs';
+import {drain,seedBuffers} from '../hosts/application/web/queue.mjs';
 
 // Exercise timing deterministically. No timers or device handles escape a test.
 function fake(t) {
@@ -48,4 +48,40 @@ test('a failed empty submission cannot resolve the original fence',async t=>{
   x.queue.submit=()=>{throw Error('closed');};
   x.tick();x.fail(Error('real failure'));
   await assert.rejects(done,/real failure/);
+});
+
+test('initial uploads span buffers and partial windows without changing any words',async()=>{
+  let pending=0,peak=0;
+  const writes=[],fences=[];
+  const queue={
+    writeBuffer(out,offset,data){
+      pending+=data.length;
+      peak=Math.max(peak,pending);
+      writes.push([out,offset,[...data]]);
+    },
+    async onSubmittedWorkDone(){fences.push(pending);pending=0;}
+  };
+  const a=Uint32Array.of(9,0x80000000,42).subarray(1);
+  const b=Uint32Array.of(0,0xffffffff,3,4,5,6,7,8);
+  await seedBuffers(queue,{a:1,b:2},{a,b},()=>false,4);
+  assert.equal(peak,4);
+  assert.deepEqual(fences,[4,4]);
+  assert.deepEqual(writes,[
+    [1,0,[0x80000000,42]], [2,0,[0,0xffffffff]],
+    [2,8,[3,4,5,6]], [2,24,[7,8]]
+  ]);
+});
+
+test('a failed queue fence stops initialization before more uploads',async()=>{
+  let writes=0;
+  const queue={
+    writeBuffer(){writes++;},
+    async onSubmittedWorkDone(){throw Error('lost on upload');}
+  };
+  const words={a:Uint32Array.of(1,2,3,4)};
+  await assert.rejects(seedBuffers(queue,{a:1},words,()=>false,2),/lost on upload/);
+  assert.equal(writes,1);
+  await assert.rejects(seedBuffers(queue,{a:1},words,()=>true,1),/Closed renderer/);
+  await assert.rejects(seedBuffers(queue,{a:1},words,()=>false,0),RangeError);
+  assert.equal(writes,1);
 });

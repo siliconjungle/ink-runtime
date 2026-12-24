@@ -3,6 +3,19 @@
 import bundle from './stages.mjs';
 import manifest from './manifest.mjs';
 const rgba=w=>[24,16,8,0].map(s=>((w>>>s)&255)/255);
+// A shader that opts into the portable format can encode normalized data
+// on devices without half-float render attachments. Strict float targets
+// must still fail rather than silently clipping signed or HDR values.
+export function attachmentFormat(gl,format) {
+  if (format==='Rgba8Unorm') return gl.RGBA8;
+  if (format!=='Rgba16Float' && format!=='Rgba16FloatOr8Unorm')
+    throw new Error('Unknown render target format '+format);
+  if (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+    return gl.RGBA16F;
+  if (format==='Rgba16FloatOr8Unorm') return gl.RGBA8;
+  throw new Error('Floating point render targets unavailable');
+}
+
 export function createGLFrame(gl,width,height,words,budgets={}) {
   const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),budgets.maxTextureDimension2D??Infinity);
   const frames=[manifest.frame,manifest.frame.fallback];
@@ -38,12 +51,11 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
     const vao=own(()=>gl.createVertexArray(),v=>gl.deleteVertexArray(v));
     gl.bindVertexArray(vao);
     for(const desc of [...frame.textures,{name:'surface',scale:1,format:'Rgba8Unorm'}]) {
-      const fp=desc.format==='Rgba16Float';
-      if(fp&&!gl.getExtension('EXT_color_buffer_float')&&!gl.getExtension('EXT_color_buffer_half_float'))throw new Error('Floating point render targets unavailable');
+      const format=attachmentFormat(gl,desc.format);
       const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
       gl.bindTexture(gl.TEXTURE_2D,texture);
       const {w,h,kind}=extent(desc);
-      gl.texStorage2D(gl.TEXTURE_2D,1,fp?gl.RGBA16F:gl.RGBA8,w,h);
+      gl.texStorage2D(gl.TEXTURE_2D,1,format,w,h);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
       textures.set(desc.name,{texture,w,h,kind});
