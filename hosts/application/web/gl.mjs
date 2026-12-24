@@ -67,7 +67,8 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       gl.bindBuffer(gl.UNIFORM_BUFFER,buffer);gl.bufferData(gl.UNIFORM_BUFFER,data,gl.DYNAMIC_DRAW);
       buffers.set(name,buffer);
     }
-    function framebuffer(targets) {
+    let depthBuffer;
+    function framebuffer(targets,depth='Disabled') {
       const fb=own(()=>gl.createFramebuffer(),v=>gl.deleteFramebuffer(v));
       gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
       const attachments=targets.map((target,i)=>{
@@ -75,6 +76,15 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         gl.framebufferTexture2D(gl.FRAMEBUFFER,attachment,gl.TEXTURE_2D,textures.get(target).texture,0);
         return attachment;
       });
+      if(depth!=='Disabled'){
+        if(!depthBuffer){
+          depthBuffer=own(()=>gl.createRenderbuffer(),v=>gl.deleteRenderbuffer(v));
+          gl.bindRenderbuffer(gl.RENDERBUFFER,depthBuffer);
+          gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,width,height);
+          gl.bindRenderbuffer(gl.RENDERBUFFER,null);
+        }
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depthBuffer);
+      }
       gl.drawBuffers(attachments);
       if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('Unsupported WebGL2 framebuffer');
       return fb;
@@ -109,10 +119,11 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
           resources.push(()=>gl.bindBufferBase(gl.UNIFORM_BUFFER,local,buffers.get(source)));
         }
       }
-      const fb=framebuffer(p.attachments.map(a=>a.target));
+      const depth=p.depth??'Disabled';
+      const fb=framebuffer(p.attachments.map(a=>a.target),depth);
       const target=textures.get(p.attachments[0].target);
       const v=p.viewport;
-      return {p,program,resources,fb,viewport:v?[v.x*width,v.y*height,v.width*width,v.height*height]:[0,0,target.w,target.h]};
+      return {p,program,resources,fb,depth,viewport:v?[v.x*width,v.y*height,v.width*width,v.height*height]:[0,0,target.w,target.h]};
     });
     gl.disable(gl.DITHER);gl.disable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
     gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.blendEquation(gl.FUNC_ADD);
@@ -127,9 +138,18 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       },
       async draw(){
         check();gl.bindVertexArray(vao);
-        for(const {p,program,resources,fb,viewport} of passes) {
+        for(const {p,program,resources,fb,depth,viewport} of passes) {
           gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
           gl.disable(gl.SCISSOR_TEST);
+          if(depth!=='Disabled'){
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+            gl.depthMask(depth!=='Test');
+            if(depth==='Clear'){
+              gl.clearDepth(1);
+              gl.clear(gl.DEPTH_BUFFER_BIT);
+            }
+          }else if(depthBuffer)gl.disable(gl.DEPTH_TEST);
           for(const [i,attachment] of p.attachments.entries())if(!attachment.load)gl.clearBufferfv(gl.COLOR,i,rgba(attachment.rgba));
           gl.enable(gl.SCISSOR_TEST);gl.viewport(...viewport);gl.scissor(...viewport);
           if(p.blend)gl.enable(gl.BLEND);else gl.disable(gl.BLEND);
@@ -138,6 +158,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
           gl.drawArraysInstanced(p.topology==='Triangles'?gl.TRIANGLES:gl.TRIANGLE_STRIP,0,p.draw.vertices,count);
         }
         gl.disable(gl.SCISSOR_TEST);
+        if(depthBuffer){gl.disable(gl.DEPTH_TEST);gl.depthMask(true);}
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
         gl.blitFramebuffer(0,0,width,height,0,height,width,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
         check();
