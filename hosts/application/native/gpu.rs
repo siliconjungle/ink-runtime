@@ -238,9 +238,7 @@ impl Graphics {
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.frame
-            .draw(&mut encoder, &self.view, &self.bindings, |name| {
-                words[name][0]
-            });
+            .draw_with_inputs(&mut encoder, &self.view, &self.bindings, words);
         let mut drawable = None;
         if let Some(screen) = &mut self.display {
             drawable = screen.acquire(&self.device)?;
