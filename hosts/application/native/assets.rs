@@ -190,7 +190,7 @@ pub fn buffers() -> Result<Words, String> {
     for frame in std::iter::once(root).chain(root.get("fallback")) {
         for pass in frame["passes"].as_array().unwrap() {
             for binding in pass["bindings"].as_array().unwrap() {
-                if binding["resource"] != "FloatTexture" {
+                if !matches!(binding["resource"].as_str(), Some("FloatTexture" | "UintTexture")) {
                     used.insert(binding["source"].as_str().unwrap());
                 }
             }

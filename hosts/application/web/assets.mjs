@@ -131,7 +131,9 @@ export async function sourceWords(store) {
   const words=Object.create(null);
   const used=new Set();
   for(const frame of [manifest.frame,manifest.frame.fallback]) if(frame)
-    for(const pass of frame.passes) for(const item of pass.bindings)if(item.resource!=='FloatTexture')used.add(item.source);
+    for(const pass of frame.passes) for(const item of pass.bindings){
+      if(item.resource!=='FloatTexture' && item.resource!=='UintTexture')used.add(item.source);
+    }
   for(const name of used) {
     if(Object.getPrototypeOf(store)===AssetStore.prototype && store.acquire===AssetStore.prototype.acquire &&
        store.release===AssetStore.prototype.release) {

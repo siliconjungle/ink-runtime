@@ -8,6 +8,7 @@ const rgba=w=>[24,16,8,0].map(s=>((w>>>s)&255)/255);
 // must still fail rather than silently clipping signed or HDR values.
 export function attachmentFormat(gl,format) {
   if (format==='Rgba8Unorm') return gl.RGBA8;
+  if (format==='R32Uint') return gl.R32UI;
   if (format!=='Rgba16Float' && format!=='Rgba16FloatOr8Unorm')
     throw new Error('Unknown render target format '+format);
   if (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
@@ -58,7 +59,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       gl.texStorage2D(gl.TEXTURE_2D,1,format,w,h);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-      textures.set(desc.name,{texture,w,h,kind});
+      textures.set(desc.name,{texture,w,h,kind,format});
     }
     const storage=new Set(frame.passes.flatMap(p=>p.bindings.filter(b=>b.resource==='ReadOnlyStorage').map(b=>b.source)));
     const packedWords=new Map();
@@ -176,7 +177,11 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
               gl.clear(gl.DEPTH_BUFFER_BIT);
             }
           }else if(depthBuffers.size)gl.disable(gl.DEPTH_TEST);
-          for(const [i,attachment] of p.attachments.entries())if(!attachment.load)gl.clearBufferfv(gl.COLOR,i,rgba(attachment.rgba));
+          for(const [i,attachment] of p.attachments.entries())if(!attachment.load){
+            if(textures.get(attachment.target).format===gl.R32UI)
+              gl.clearBufferuiv(gl.COLOR,i,[attachment.rgba,0,0,0]);
+            else gl.clearBufferfv(gl.COLOR,i,rgba(attachment.rgba));
+          }
           gl.enable(gl.SCISSOR_TEST);gl.viewport(...viewport);gl.scissor(...viewport);
           if(p.blend)gl.enable(gl.BLEND);else gl.disable(gl.BLEND);
           gl.useProgram(program);for(const bind of resources)bind();
