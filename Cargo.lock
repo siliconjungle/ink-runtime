@@ -106,7 +106,7 @@ dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
  "ink-core",
  "ink-lowering-js",
- "ink-lowering-rust",
+ "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=9c07f0ea00f07b453b58e457157fcbad4196e46f)",
  "serde_json",
  "sha2",
 ]
@@ -129,7 +129,21 @@ source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=9c07f0ea00f
 dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
  "ink-core",
- "ink-native-support",
+ "ink-native-support 0.1.0 (git+https://github.com/siliconjungle/ink-native-support?rev=1f44aee121d91edc9135211e693b48c9e6c40d1c)",
+ "num-bigint",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "ink-lowering-rust"
+version = "0.1.0"
+source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=c0c9400ee3c3075e7aebb529015ec125d460aa5b#c0c9400ee3c3075e7aebb529015ec125d460aa5b"
+dependencies = [
+ "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
+ "ink-core",
+ "ink-native-support 0.1.0 (git+https://github.com/siliconjungle/ink-native-support?rev=a23d2bfc6d0c095b2d9a8baea37d14ef295876dd)",
  "num-bigint",
  "serde",
  "serde_json",
@@ -143,13 +157,18 @@ source = "git+https://github.com/siliconjungle/ink-lowering-wasm?rev=00dfb7740d6
 dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
  "ink-core",
- "ink-lowering-rust",
+ "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=9c07f0ea00f07b453b58e457157fcbad4196e46f)",
 ]
 
 [[package]]
 name = "ink-native-support"
 version = "0.1.0"
 source = "git+https://github.com/siliconjungle/ink-native-support?rev=1f44aee121d91edc9135211e693b48c9e6c40d1c#1f44aee121d91edc9135211e693b48c9e6c40d1c"
+
+[[package]]
+name = "ink-native-support"
+version = "0.1.0"
+source = "git+https://github.com/siliconjungle/ink-native-support?rev=a23d2bfc6d0c095b2d9a8baea37d14ef295876dd#a23d2bfc6d0c095b2d9a8baea37d14ef295876dd"
 
 [[package]]
 name = "ink-runtime"
@@ -159,9 +178,9 @@ dependencies = [
  "ink-core",
  "ink-lowering-gpu",
  "ink-lowering-js",
- "ink-lowering-rust",
+ "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=c0c9400ee3c3075e7aebb529015ec125d460aa5b)",
  "ink-lowering-wasm",
- "ink-native-support",
+ "ink-native-support 0.1.0 (git+https://github.com/siliconjungle/ink-native-support?rev=a23d2bfc6d0c095b2d9a8baea37d14ef295876dd)",
  "serde_json",
  "sha2",
 ]

@@ -84,6 +84,113 @@ pub fn emit_native_with_buffers(
     cargo: &str,
     external_buffers: bool,
 ) -> LangResult<()> {
+    native_package(out, step, timed, cargo, external_buffers, &[])
+}
+
+/// Materialize a statically linked application and its local Rust dependencies.
+/// Only helper libraries are split. State and actions remain private to the root.
+pub fn emit_typed_native(
+    out: &Path,
+    step: &str,
+    timed: bool,
+    cargo: &str,
+    mut model: ink_lowering_rust::native_app::Project,
+) -> LangResult<()> {
+    let project = out.join("native");
+    fs::create_dir_all(project.join("src")).map_err(|e| format!("create native sources: {e}"))?;
+    super::emit_initial_state(&project, None)?;
+    model.source.push_str(super::INITIAL_STATE_INCLUDE);
+    put(&project, "src/lib.rs", model.source)?;
+    native_package(out, step, timed, cargo, true, &model.libraries)
+}
+
+fn write_crates(
+    project: &Path,
+    libraries: &[ink_lowering_rust::native_app::Library],
+) -> LangResult<()> {
+    use std::fmt::Write;
+    let manifest = include_str!("../hosts/application/native/Cargo.template.toml");
+    let lock = include_str!("../hosts/application/native/Cargo.lock");
+    if libraries.is_empty() {
+        put(project, "Cargo.toml", manifest)?;
+        return put(project, "Cargo.lock", lock);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut paths = String::new();
+    let mut entries = String::new();
+    let mut local = String::new();
+    for (i, library) in libraries.iter().enumerate() {
+        let name = &library.name;
+        let expected = if i == 0 {
+            "inkdata".into()
+        } else {
+            format!("inkbatch{}", i - 1)
+        };
+        if name != &expected || library.dependencies.iter().any(|d| !names.contains(d)) {
+            return Err("invalid native application library graph".into());
+        }
+        names.insert(name.clone());
+        let mut toml=format!("[package]\nname={name:?}\nversion=\"0.1.0\"\nedition=\"2021\"\npublish=false\n[lib]\npath=\"lib.rs\"\n[dependencies]\n");
+        let mut deps = library.dependencies.clone();
+        for dep in &deps {
+            writeln!(toml, "{dep}={{path=\"../{dep}\"}}").unwrap();
+        }
+        if i == 0 {
+            // Use the same exact versions and features as the root project.
+            for dep in ["num-bigint", "serde_json", "sha2"] {
+                let declaration = manifest
+                    .lines()
+                    .find(|line| {
+                        line.split_once('=')
+                            .is_some_and(|(key, _)| key.trim() == dep)
+                    })
+                    .ok_or("missing native data dependency")?;
+                writeln!(toml, "{declaration}").unwrap();
+                deps.push(dep.to_owned());
+            }
+        }
+        writeln!(paths, "{name}={{path=\"{name}\"}}").unwrap();
+        writeln!(local, " {name:?},").unwrap();
+        writeln!(
+            entries,
+            "\n[[package]]\nname = {name:?}\nversion = \"0.1.0\"\ndependencies = ["
+        )
+        .unwrap();
+        deps.sort();
+        for d in deps {
+            writeln!(entries, " {d:?},").unwrap();
+        }
+        entries.push_str("]\n");
+        let dir = project.join(name);
+        fs::create_dir_all(&dir).map_err(|e| format!("create native library {name}: {e}"))?;
+        put(&dir, "Cargo.toml", toml)?;
+        put(&dir, "lib.rs", &library.source)?;
+    }
+    let marker = "[dependencies]\n";
+    let root = "name = \"compiled-state\"\nversion = \"0.1.0\"\ndependencies = [\n";
+    if manifest.matches(marker).count() != 1 || lock.matches(root).count() != 1 {
+        return Err("native application dependency template mismatch".into());
+    }
+    put(
+        project,
+        "Cargo.toml",
+        manifest.replacen(marker, &format!("{marker}{paths}"), 1),
+    )?;
+    put(
+        project,
+        "Cargo.lock",
+        lock.replacen(root, &format!("{root}{local}"), 1) + &entries,
+    )
+}
+
+fn native_package(
+    out: &Path,
+    step: &str,
+    timed: bool,
+    cargo: &str,
+    external_buffers: bool,
+    libraries: &[ink_lowering_rust::native_app::Library],
+) -> LangResult<()> {
     if step.is_empty() || !step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("invalid application step name".into());
     }
@@ -109,16 +216,7 @@ pub fn emit_native_with_buffers(
     for name in ["render.rs", "schema.rs", "frame.json", "shader.wgsl"] {
         fs::copy(out.join("render").join(name), src.join(name)).map_err(|e| e.to_string())?;
     }
-    put(
-        &project,
-        "Cargo.toml",
-        include_str!("../hosts/application/native/Cargo.template.toml"),
-    )?;
-    put(
-        &project,
-        "Cargo.lock",
-        include_str!("../hosts/application/native/Cargo.lock"),
-    )?;
+    write_crates(&project, libraries)?;
     let descriptor = fs::read(out.join("app.json")).map_err(|e| e.to_string())?;
     let data: serde_json::Value = serde_json::from_slice(&descriptor).map_err(|e| e.to_string())?;
     let mut assets = format!(
