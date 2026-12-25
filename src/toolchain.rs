@@ -3,18 +3,40 @@ use ink_core::LangResult;
 use std::{path::Path, process::Command};
 mod portable;
 mod remap;
+pub(crate) mod generated;
 pub(crate) use portable::configure as portable_paths;
-pub(crate) fn target_dir(project:&Path)->LangResult<(std::path::PathBuf,Option<std::fs::File>)> {
-    if let Some(path)=std::env::var_os("INK_COMPILED_TARGET_DIR") {
-        let path=std::path::PathBuf::from(path);
-        std::fs::create_dir_all(&path).map_err(|e|e.to_string())?;
-        let lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.join(".artifact-lock")).map_err(|e|e.to_string())?;
-        // Cargo's own lock ends before our copy. Retain a separate lock through
-        // publication so another project with the same crate name cannot replace
-        // the shared output between successful compilation and copying it.
-        lock.lock().map_err(|e|e.to_string())?;
-        Ok((path,Some(lock)))
-    }else{Ok((project.join("target"),None))}
+pub(crate) fn target_dir(
+    project: &Path,
+) -> LangResult<(std::path::PathBuf, Option<std::fs::File>)> {
+    let local = || (project.join("target"), None);
+    if let Some(path) = std::env::var_os("INK_COMPILED_TARGET_DIR").filter(|v| !v.is_empty()) {
+        shared_target(path.into())
+    } else if let Some(cache) = std::env::var_os("INK_BUILD_CACHE").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(cache).join("cargo-v1");
+        // An optional cache must not turn a working build into a failure.
+        shared_target(path).or_else(|_| Ok(local()))
+    } else {
+        Ok(local())
+    }
+}
+
+fn shared_target(
+    path: std::path::PathBuf,
+) -> LangResult<(std::path::PathBuf, Option<std::fs::File>)> {
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.join(".artifact-lock"))
+        .map_err(|e| e.to_string())?;
+    // Cargo's own lock ends before our copy. Retain a separate lock through
+    // publication so another project with the same crate name cannot replace
+    // the shared output between successful compilation and copying it.
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok((path, Some(lock)))
 }
 /// Every wasm32 build enables 128-bit SIMD so vectorised loops use it. All
 /// current engines support it (Chrome 91, Firefox 89, Safari 16.4, Node 16.4).

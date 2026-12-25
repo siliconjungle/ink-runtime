@@ -40,6 +40,10 @@
     {
       "path": "tests",
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
+    },
+    {
+      "path": "src/toolchain/generated.rs",
+      "reason": "Source or reproducibility input for the native Ink application toolchain."
     }
   ],
   "safe_to_remove": []

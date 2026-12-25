@@ -13,7 +13,17 @@ pub const EXECUTION_RECORDER_JS:&str=include_str!("../hosts/execution-lifecycle.
 /// Explicit host-clock/device-allocation acquisition; no execution selection.
 pub const DEVICE_EXECUTION_RECORDER_JS:&str=include_str!("../hosts/device-execution-lifecycle.mjs");
 fn put(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
-    fs::write(dir.join(name), bytes).map_err(|e| e.to_string())
+    let path = dir.join(name);
+    let bytes = bytes.as_ref();
+    // Preserve Cargo's freshness information when updating a generated
+    // project in place. Identical content alone permits skipping the write.
+    if std::env::var_os("INK_BUILD_CACHE").is_some_and(|v| !v.is_empty())
+        && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && fs::read(&path).is_ok_and(|old| old == bytes)
+    {
+        return Ok(());
+    }
+    fs::write(path, bytes).map_err(|e| e.to_string())
 }
 fn remove_c_artifacts(dir:&Path)->LangResult<()>{
     for name in ["cpu.c","native/cpu.c","native/build.rs","program.c","state-abi.h","zig-cc","zig-ar"]{

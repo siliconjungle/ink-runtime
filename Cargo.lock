@@ -139,7 +139,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-rust"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=c0c9400ee3c3075e7aebb529015ec125d460aa5b#c0c9400ee3c3075e7aebb529015ec125d460aa5b"
+source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=cde1405bf683d3645c6b451d8d7dd36fe47a96d4#cde1405bf683d3645c6b451d8d7dd36fe47a96d4"
 dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
  "ink-core",
@@ -178,7 +178,7 @@ dependencies = [
  "ink-core",
  "ink-lowering-gpu",
  "ink-lowering-js",
- "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=c0c9400ee3c3075e7aebb529015ec125d460aa5b)",
+ "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=cde1405bf683d3645c6b451d8d7dd36fe47a96d4)",
  "ink-lowering-wasm",
  "ink-native-support 0.1.0 (git+https://github.com/siliconjungle/ink-native-support?rev=a23d2bfc6d0c095b2d9a8baea37d14ef295876dd)",
  "serde_json",

@@ -25,11 +25,20 @@ pub fn emit_web(web: &Path) -> LangResult<()> {
     Ok(())
 }
 
-fn build(project: &Path, cargo: &str, wasm: bool, output: &Path) -> LangResult<()> {
-    let (target, _lock) = toolchain::target_dir(project)?;
+fn build(
+    project: &Path, cargo: &str, wasm: bool, output: &Path,
+    libraries: usize, embedded: &[&str],
+) -> LangResult<()> {
+    let (target, lock) = toolchain::target_dir(project)?;
+    let input = if lock.is_some() {
+        let shape = if wasm { "app-wasm" } else { "app-native" };
+        toolchain::generated::project(project, &target, shape, libraries, embedded)
+    } else {
+        project.to_owned()
+    };
     let mut cmd = Command::new(cargo);
     cmd.args(["build", "--release", "--locked", "--manifest-path"])
-        .arg(project.join("Cargo.toml"))
+        .arg(input.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target);
     if wasm {
@@ -57,7 +66,7 @@ fn build(project: &Path, cargo: &str, wasm: bool, output: &Path) -> LangResult<(
     if wasm {
         toolchain::optimise_wasm(output)?;
     }
-    if target == project.join("target") {
+    if lock.is_none() {
         fs::remove_dir_all(target).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -69,7 +78,7 @@ pub fn emit_wasm(project: &Path, web: &Path, cargo: &str) -> LangResult<()> {
         include_str!("../hosts/application/wasm.lock"),
     )?;
     put(web, "state-wasm.mjs", super::STATE_WASM_HOST)?;
-    build(project, cargo, true, &web.join("model.wasm"))
+    build(project, cargo, true, &web.join("model.wasm"), 0, &[])
 }
 pub fn emit_native(out: &Path, step: &str, timed: bool, cargo: &str) -> LangResult<()> {
     emit_native_with_buffers(out, step, timed, cargo, false)
@@ -223,6 +232,7 @@ fn native_package(
         "pub const EXTERNAL_BUFFERS:bool={external_buffers};\npub const FILES:&[(&str,&[u8])]=&[\n"
     );
     let mut buffers = std::collections::BTreeSet::new();
+    let mut embedded = Vec::new();
     for asset in data["assets"].as_array().ok_or("invalid assets")? {
         let hash = asset["sha256"].as_str().ok_or("invalid asset")?;
         if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -232,6 +242,7 @@ fn native_package(
             buffers.insert(hash);
             continue;
         }
+        embedded.push(hash);
         assets.push_str(&format!(
             "({hash:?},include_bytes!(\"../../assets/{hash}\")),\n"
         ));
@@ -244,7 +255,7 @@ model.invoke_l_{step}(input)
 }}\n"));
     put(&src, "binding.rs", assets)?;
     let exe = bin.join(format!("ink-application{}", std::env::consts::EXE_SUFFIX));
-    build(&project, cargo, false, &exe)?;
+    build(&project, cargo, false, &exe, libraries.len(), &embedded)?;
     if cfg!(target_os = "macos") {
         let id = data["id"].as_str().ok_or("invalid id")?;
         if !id
