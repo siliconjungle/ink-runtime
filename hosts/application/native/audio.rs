@@ -197,7 +197,7 @@ impl Audio {
     }
     pub fn play(&mut self, id: u32, name: &str, volume: f32, looping: bool) -> Result<(), String> {
         gain(volume)?;
-        let clip = pcm::read(assets::bytes(name, Some("audio"))?)?;
+        let clip = pcm::read(assets::audio(name)?)?;
         self.open()?;
         self.mixer
             .lock()

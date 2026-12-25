@@ -30,11 +30,41 @@ struct Desktop {
     storage: Result<Storage, String>,
     last: Option<Instant>,
     wake: Instant,
+    interval: Duration,
     failure: Option<String>,
     trace: Option<VecDeque<Input>>,
     prefetched: BTreeSet<String>,
     suspended: bool,
 }
+fn frame_interval(timed: bool, millihertz: Option<u32>) -> Duration {
+    // Legacy applications count host calls. Only elapsed-time applications
+    // can safely consume additional input packets on faster displays.
+    match millihertz {
+        Some(rate) if timed && (60_001..=1_000_000).contains(&rate) => {
+            Duration::from_nanos(1_000_000_000_000 / u64::from(rate))
+        }
+        _ => Duration::from_nanos(16_666_667),
+    }
+}
+
+fn display_interval(window: &Window) -> Duration {
+    let rate = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz());
+    frame_interval(crate::binding::TIMED, rate)
+}
+
+#[test]
+fn only_timed_hosts_follow_high_refresh_displays() {
+    let old = Duration::from_nanos(16_666_667);
+    for rate in [None, Some(0), Some(59_940), Some(60_000), Some(u32::MAX)] {
+        assert_eq!(frame_interval(true, rate), old);
+    }
+    assert_eq!(frame_interval(false, Some(240_000)), old);
+    assert_eq!(frame_interval(true, Some(120_000)).as_nanos(), 8_333_333);
+    assert_eq!(frame_interval(true, Some(240_000)).as_nanos(), 4_166_666);
+}
+
 fn text(v: &Value) -> Result<&str, String> {
     v.as_str().ok_or("expected string effect parameter".into())
 }
@@ -131,7 +161,7 @@ impl Desktop {
                     assets::verify(name)?;
                     self.prefetched.insert(name.into());
                 } else {
-                    assets::bytes(name, None)?;
+                    assets::entry(name, None)?;
                     self.prefetched.remove(name);
                 }
                 self.input
@@ -209,7 +239,7 @@ impl Desktop {
             }
             return Ok(false);
         }
-        self.wake = now + Duration::from_nanos(16_666_667);
+        self.wake = now + self.interval;
         Ok(true)
     }
     fn fail(&mut self, events: &ActiveEventLoop, error: String) {
@@ -225,6 +255,9 @@ impl ApplicationHandler for Desktop {
             return;
         }
         self.last = None;
+        if let Some(win) = &self.window {
+            self.interval = display_interval(win);
+        }
         self.wake = Instant::now();
     }
     fn suspended(&mut self, _: &ActiveEventLoop) {
@@ -236,6 +269,15 @@ impl ApplicationHandler for Desktop {
         if let Some(win) = &self.window {
             if id != win.id() {
                 return;
+            }
+            if matches!(
+                event,
+                WindowEvent::Moved(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::Focused(true)
+            ) {
+                self.interval = display_interval(win);
             }
             if let WindowEvent::Resized(size) = &event {
                 if let Some(r) = &mut self.renderer {
@@ -287,6 +329,7 @@ pub fn run(trace: Option<Vec<Input>>) -> Result<(), String> {
         audio: Audio::default(),
         last: None,
         wake: Instant::now(),
+        interval: frame_interval(false, None),
         failure: None,
         trace: trace.map(VecDeque::from),
         prefetched: BTreeSet::new(),

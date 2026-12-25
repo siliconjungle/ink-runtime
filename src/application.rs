@@ -72,6 +72,18 @@ pub fn emit_wasm(project: &Path, web: &Path, cargo: &str) -> LangResult<()> {
     build(project, cargo, true, &web.join("model.wasm"))
 }
 pub fn emit_native(out: &Path, step: &str, timed: bool, cargo: &str) -> LangResult<()> {
+    emit_native_with_buffers(out, step, timed, cargo, false)
+}
+
+/// Keep large immutable graphics buffers out of rustc. A portable installation
+/// contains bin/ and assets/ together. The macOS bundle carries its own copy.
+pub fn emit_native_with_buffers(
+    out: &Path,
+    step: &str,
+    timed: bool,
+    cargo: &str,
+    external_buffers: bool,
+) -> LangResult<()> {
     if step.is_empty() || !step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("invalid application step name".into());
     }
@@ -109,11 +121,18 @@ pub fn emit_native(out: &Path, step: &str, timed: bool, cargo: &str) -> LangResu
     )?;
     let descriptor = fs::read(out.join("app.json")).map_err(|e| e.to_string())?;
     let data: serde_json::Value = serde_json::from_slice(&descriptor).map_err(|e| e.to_string())?;
-    let mut assets = String::from("pub const FILES:&[(&str,&[u8])]=&[\n");
+    let mut assets = format!(
+        "pub const EXTERNAL_BUFFERS:bool={external_buffers};\npub const FILES:&[(&str,&[u8])]=&[\n"
+    );
+    let mut buffers = std::collections::BTreeSet::new();
     for asset in data["assets"].as_array().ok_or("invalid assets")? {
         let hash = asset["sha256"].as_str().ok_or("invalid asset")?;
         if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("invalid asset sha256".into());
+        }
+        if external_buffers && asset["kind"] == "buffer" {
+            buffers.insert(hash);
+            continue;
         }
         assets.push_str(&format!(
             "({hash:?},include_bytes!(\"../../assets/{hash}\")),\n"
@@ -141,6 +160,14 @@ model.invoke_l_{step}(input)
         let dir = contents.join("MacOS");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         fs::copy(&exe, dir.join("ink-application")).map_err(|e| e.to_string())?;
+        if !buffers.is_empty() {
+            let resources = contents.join("Resources/assets");
+            fs::create_dir_all(&resources).map_err(|e| e.to_string())?;
+            for hash in buffers {
+                fs::copy(out.join("assets").join(hash), resources.join(hash))
+                    .map_err(|e| format!("copy application buffer {hash}: {e}"))?;
+            }
+        }
         put(
             &contents,
             "Info.plist",

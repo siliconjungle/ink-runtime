@@ -1,11 +1,11 @@
-//! Present and replay share the same pipelines, retained source words and loss path.
+//! Present and replay share pipelines, retained upload prefixes and device recovery.
 use crate::{
     assets, manifest,
     render::{RenderBindings, RenderFrame},
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -73,7 +73,7 @@ struct Graphics {
     _instance: wgpu::Instance,
 }
 impl Graphics {
-    fn new(window: Option<&Arc<Window>>, words: &assets::Words) -> Result<Self, String> {
+    fn new(window: Option<&Arc<Window>>, words: &mut assets::Words) -> Result<Self, String> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = window
@@ -101,18 +101,25 @@ impl Graphics {
         let [width, height] = dimensions();
         let frame = RenderFrame::new(&device, TextureFormat::Rgba8Unorm, [width, height], &[])?;
         let mut buffers = BTreeMap::new();
-        for (name, source) in words {
-            buffers.insert(
-                name.clone(),
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(name),
-                    contents: &encode(source),
-                    usage: BufferUsages::STORAGE
-                        | BufferUsages::UNIFORM
-                        | BufferUsages::COPY_SRC
-                        | BufferUsages::COPY_DST,
-                }),
-            );
+        for (name, prefix) in words {
+            // Immutable tails already live in the verified package. Retain only
+            // the draw-count word and any range the application has changed.
+            let source = assets::verified_buffer(name)?;
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(name),
+                contents: &source,
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::UNIFORM
+                    | BufferUsages::COPY_SRC
+                    | BufferUsages::COPY_DST,
+            });
+            if prefix.is_empty() {
+                prefix.push(u32::from_le_bytes(source[..4].try_into().unwrap()));
+            } else {
+                // On recovery this includes any uploads still pending at loss.
+                queue.write_buffer(&buffer, 0, &encode(prefix));
+            }
+            buffers.insert(name.clone(), buffer);
         }
         let refs = buffers
             .iter()
@@ -205,7 +212,7 @@ impl Graphics {
     fn draw(
         &mut self,
         words: &assets::Words,
-        dirty: &BTreeSet<String>,
+        dirty: &BTreeMap<String, usize>,
         present: bool,
     ) -> Result<(), String> {
         self.check()?;
@@ -213,9 +220,9 @@ impl Graphics {
             let previous = self.submissions.pop_front();
             self.wait(previous)?;
         }
-        for name in dirty {
+        for (name, &end) in dirty {
             self.queue
-                .write_buffer(&self.buffers[name], 0, &encode(&words[name]));
+                .write_buffer(&self.buffers[name], 0, &encode(&words[name][..end]));
         }
         if !present {
             if !dirty.is_empty() {
@@ -296,17 +303,64 @@ fn encode(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+// Upload commands replace a prefix, leaving all subsequent words untouched.
+// Multiple commands in one frame may shrink that prefix again. Keep the
+// largest extent until a successful submit or a full device reconstruction.
+fn stage_prefix(
+    target: &mut Vec<u32>,
+    capacity: u64,
+    dirty: &mut BTreeMap<String, usize>,
+    name: &str,
+    values: &[u32],
+) -> Result<(), String> {
+    if values.len() as u64 > capacity {
+        return Err("upload exceeds declared buffer".into());
+    }
+    if target.get(..values.len()) != Some(values) {
+        if values.len() > target.len() {
+            target.resize(values.len(), 0);
+        }
+        target[..values.len()].copy_from_slice(values);
+        let end = dirty.entry(name.to_owned()).or_default();
+        *end = (*end).max(values.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn stage_prefix_preserves_unwritten_words_and_pending_writes() {
+    let mut words = vec![1];
+    let mut dirty = BTreeMap::new();
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[]).unwrap();
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[1]).unwrap();
+    assert!(dirty.is_empty());
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[10, 20, 30, 40]).unwrap();
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[11]).unwrap();
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[11, 20, 30, 40]).unwrap();
+    assert!(stage_prefix(&mut words, 6, &mut dirty, "a", &[0; 7]).is_err());
+    assert_eq!(words, [11, 20, 30, 40]);
+    assert_eq!(dirty["a"], 4);
+    dirty.clear();
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[0]).unwrap();
+    assert_eq!(dirty["a"], 1);
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[0, 2, 3]).unwrap();
+    assert_eq!(dirty["a"], 3);
+    // A zero beyond the previous extent may replace a nonzero package word.
+    stage_prefix(&mut words, 6, &mut dirty, "a", &[0, 2, 3, 40, 0]).unwrap();
+    assert_eq!(dirty["a"], 5);
+}
+
 pub struct Renderer {
     host: Graphics,
     window: Option<Arc<Window>>,
     words: assets::Words,
-    dirty: BTreeSet<String>,
+    dirty: BTreeMap<String, usize>,
     draws: Vec<(u64, u64, Option<&'static str>)>,
 }
 impl Renderer {
     pub fn new(window: Option<Arc<Window>>) -> Result<Self, String> {
-        let words = assets::buffers()?;
-        let host = Graphics::new(window.as_ref(), &words)?;
+        let mut words = assets::buffers()?;
+        let host = Graphics::new(window.as_ref(), &mut words)?;
         let frame = &manifest()["frame"];
         let mut draws = vec![];
         for f in std::iter::once(frame).chain(frame.get("fallback")) {
@@ -323,7 +377,7 @@ impl Renderer {
             host,
             window,
             words,
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             draws,
         })
     }
@@ -341,12 +395,13 @@ impl Renderer {
             .words
             .get_mut(name)
             .ok_or_else(|| format!("unknown buffer {name}"))?;
-        let prefix = target
-            .get_mut(..values.len())
-            .ok_or("upload exceeds declared buffer")?;
-        prefix.copy_from_slice(values);
-        self.dirty.insert(name.to_owned());
-        Ok(())
+        stage_prefix(
+            target,
+            self.host.buffers[name].size() / 4,
+            &mut self.dirty,
+            name,
+            values,
+        )
     }
     pub fn submit(&mut self, present: bool) -> Result<(), String> {
         if present {
@@ -370,7 +425,7 @@ impl Renderer {
         self.host.pixels()
     }
     pub fn recover(&mut self) -> Result<(), String> {
-        self.host = Graphics::new(self.window.as_ref(), &self.words)?;
+        self.host = Graphics::new(self.window.as_ref(), &mut self.words)?;
         self.dirty.clear();
         Ok(())
     }
