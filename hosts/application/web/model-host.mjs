@@ -2,7 +2,7 @@
 import manifest from './manifest.mjs';
 const basic = ['Key','Pointer','Button','Wheel','Resize','Focus','Text','Completion','Fault','Close'];
 const extended = ['Basic','Visible','PointerLocked','Controller','Axis','PadButton','Asset','Device','AudioEnded'];
-const commands = ['Upload','Title','PointerLock','CursorVisible','Quit','Play','Stop','Store','Load','Stream','Prefetch','Release','Volume'];
+const commands = ['Upload','Title','PointerLock','CursorVisible','Quit','Play','Stop','Store','Load','Stream','Prefetch','Release','Volume','Subview'];
 
 function sum(names, type, value) {
   const index = names.indexOf(type);

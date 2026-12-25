@@ -48,11 +48,9 @@ fn replay(file: &Path, out: &Path, graphics: bool, recover: bool) -> Result<(), 
         let frame = state.step(input, |_| Ok(()))?;
         if let Some(r) = &mut renderer {
             for effect in &frame.commands {
-                if let Command::Upload(name, values) = effect {
-                    r.upload(name, values)?;
-                }
+                r.render_command(effect)?;
             }
-            r.submit(frame.present)?;
+            r.submit_for_replay(frame.present, recover && !recovered && frame.present)?;
             if frame.present {
                 let bytes = r.pixels()?;
                 let path = format!("frame-{i:06}.rgba");
@@ -119,9 +117,7 @@ fn benchmark(file: &Path, count: usize, graphics: bool) -> Result<(), String> {
         }
         if let Some(r) = &mut renderer {
             for cmd in &frame.commands {
-                if let Command::Upload(name, words) = cmd {
-                    r.upload(name, words)?;
-                }
+                r.render_command(cmd)?;
             }
             r.submit(frame.present)?;
         }

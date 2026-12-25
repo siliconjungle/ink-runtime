@@ -43,11 +43,9 @@ pub fn run(backend: &str, file: &Path, hardware: bool) -> Result<(), String> {
         let frame = model.step(input, |_| Ok(()))?;
         seen += 1;
         for c in &frame.commands {
-            if let Command::Upload(name, words) = c {
-                r.upload(name, words)?;
-            }
+            r.render_command(c)?;
         }
-        r.submit(frame.present)?;
+        r.submit_for_replay(frame.present, rendered == 1 && frame.present)?;
         if frame.present {
             let image = r.pixels()?;
             if image.is_empty() {

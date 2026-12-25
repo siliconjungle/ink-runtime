@@ -7,6 +7,18 @@ import {sourceWords} from './assets.mjs';
 const {width,height}=manifest.render_size;
 const extent={width,height,depthOrArrayLayers:1};
 
+// Match the native host. Regions are expressed in the application's
+// render resolution, independently of the CSS or swap-chain size.
+export function checkedRegions(regions) {
+  if (!Array.isArray(regions)||!regions.length||regions.length>16)
+    throw new RangeError('Subview requires 1 to 16 regions');
+  return regions.map(({x,y,width:w,height:h})=>{
+    if(![x,y,w,h].every(Number.isSafeInteger)||x<0||y<0||w<=0||h<=0||x+w>width||y+h>height)
+      throw new RangeError('Subview outside render surface');
+    return {x,y,width:w,height:h};
+  });
+}
+
 
 async function gpuFrame(canvas,words,adapter,notify) {
   const format=navigator.gpu.getPreferredCanvasFormat();
@@ -33,7 +45,9 @@ async function gpuFrame(canvas,words,adapter,notify) {
     }
     await seedBuffers(device.queue,buffers,words,()=>closed);
     const bindings=frame.bind(buffers);
-    const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC}));
+    const copies=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC;
+    const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|copies}));
+    let composite;
     const view=output.createView();
     const error=await device.popErrorScope();
     if (error)throw new Error(error.message);
@@ -44,11 +58,20 @@ async function gpuFrame(canvas,words,adapter,notify) {
     async function flush() {if(outstanding||pendingWrites){await drain(device.queue,()=>closed);outstanding=0;pendingWrites=false;}}
     return {close,device,flush,
       upload(name,words) {device.queue.writeBuffer(buffers[name],0,words);pendingWrites=true;},
-      async draw(){
+      async draw(regions=null,last=true){
         if(outstanding>=2)await flush();
         const encoder=device.createCommandEncoder();
         frame.draw(encoder,view,bindings);
-        encoder.copyTextureToTexture({texture:output},{texture:context.getCurrentTexture()},extent);
+        if(regions||!last){
+          composite??=own(device.createTexture({size:extent,format,usage:copies}));
+          if(!regions)encoder.copyTextureToTexture({texture:output},{texture:composite},extent);
+          else for(const {x,y,width,height} of regions){
+            const origin={x,y};
+            encoder.copyTextureToTexture({texture:output,origin},{texture:composite,origin},{width,height});
+          }
+          if(last)encoder.copyTextureToTexture({texture:composite},{texture:output},extent);
+        }
+        if(last)encoder.copyTextureToTexture({texture:output},{texture:context.getCurrentTexture()},extent);
         device.queue.submit([encoder.finish()]);++outstanding;
       },
       async pixels(){
@@ -75,6 +98,8 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   if(!['auto','webgpu','webgl2'].includes(api) || (api!=='auto' && allowed!=='both' && api!==allowed))throw new Error('Graphics API not in application bundle');
   const words=await sourceWords(store);
   const wordsInFlight=new Set();
+  const views=[];
+  let viewWords=0;
   const requests=[];
   for(const f of [manifest.frame,manifest.frame.fallback])if(f)
     for(const p of f.passes)requests.push(p.draw);
@@ -129,6 +154,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   function close(){
     closed=true;generation++;
     abort.abort();active?.close();active=null;
+    views.length=0;viewWords=0;
     for(const name of Object.keys(words))delete words[name];
   }
   try{await recover();}catch(e){close();throw e;}
@@ -137,26 +163,56 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     get available(){return !closed&&!lost;},
     get hardware(){return active?.device??context;},
     recover,close,
+    subview(regions) {
+      if(closed)throw new Error('Closed renderer');
+      if(views.length>=7)throw new RangeError('Too many application subviews');
+      views.push({regions:checkedRegions(regions),uploads:new Map()});
+    },
     upload({name,words:values}) {
       if(closed)throw new Error('Closed renderer');
       const array=words[name];
       if(!array || values.length>array.length)throw new Error('Upload outside declared buffer '+name);
-      array.set(values);
-      wordsInFlight.add(name);
+      if(views.length){
+        if(viewWords+values.length>16777216)throw new RangeError('Subview upload budget exceeded');
+        // Snapshot borrowed command storage. A later short prefix overwrites
+        // only its own words, leaving the previous tail in this view intact.
+        const uploads=views[views.length-1].uploads;
+        const previous=uploads.get(name);
+        if(previous&&values.length<=previous.length)previous.set(values);
+        else uploads.set(name,Uint32Array.from(values));
+        viewWords+=values.length;
+      }else{
+        array.set(values);
+        wordsInFlight.add(name);
+      }
     },
     async flush(present=false) {
       if(closed)throw new Error('Closed renderer');
-      if(!active)return false;
       const target=active;
-      for(const name of wordsInFlight)target.upload(name,words[name]);
-      wordsInFlight.clear();
-      if(present) {
-        for(const draw of requests){
-          const count=draw.packed_count===null?draw.instances:words[draw.packed_count][0];
-          if(draw.vertices*count>67108864)throw new Error('Application draw exceeds vertex budget');
+      const layers=views.length?views.splice(0):null;
+      viewWords=0;
+      // The first draw supplies the full background. The same graph and
+      // immutable GPU buffers serve every later draw, in command order.
+      const n=layers?.length??0;
+      for(let i=0;i<=n;i++){
+        const layer=i===0?null:layers[i-1];
+        if(layer)for(const [name,data] of layer.uploads){
+          words[name].set(data);
+          wordsInFlight.add(name);
         }
-        await target.draw();
-      } else await target.flush?.();
+        if(!target||target!==active)continue;
+        for(const name of wordsInFlight)target.upload(name,words[name]);
+        wordsInFlight.clear();
+        if(present) {
+          for(const draw of requests){
+            const count=draw.packed_count===null?draw.instances:words[draw.packed_count][0];
+            if(draw.vertices*count>67108864)throw new Error('Application draw exceeds vertex budget');
+          }
+          await target.draw(layer?.regions??null,i===n);
+        }
+      }
+      if(!target||target!==active)return false;
+      if(!present)await target.flush?.();
       return target===active;
     },
     async pixels(){if(!active)throw new Error('Renderer unavailable');return active.pixels();},

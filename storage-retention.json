@@ -42,6 +42,10 @@
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
     },
     {
+      "path": "tests/application-subview.mjs",
+      "reason": "Reproduce application subview composition, upload and region checks."
+    },
+    {
       "path": "src/toolchain/generated.rs",
       "reason": "Source or reproducibility input for the native Ink application toolchain."
     }

@@ -59,12 +59,67 @@ impl Display {
 #[cfg(feature = "application-proof")]
 #[path = "gpu_check.rs"]
 pub mod check;
+#[derive(Clone, Copy)]
+struct Region {
+    origin: wgpu::Origin3d,
+    extent: wgpu::Extent3d,
+}
+fn checked_regions(value: &Value, [width, height]: [u32; 2]) -> Result<Vec<Region>, String> {
+    let regions = value
+        .as_array()
+        .filter(|r| (1..=16).contains(&r.len()))
+        .ok_or("subview requires 1 to 16 regions")?;
+    regions
+        .iter()
+        .map(|r| {
+            let read = |name: &str| {
+                r[name]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("invalid subview coordinate")
+            };
+            let (x, y, w, h) = (read("x")?, read("y")?, read("width")?, read("height")?);
+            if w == 0 || h == 0 || x >= width || y >= height || w > width - x || h > height - y {
+                return Err("subview outside render surface".into());
+            }
+            Ok(Region {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                extent: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            })
+        })
+        .collect()
+}
+struct Subview {
+    regions: Vec<Region>,
+    updates: assets::Words,
+}
+#[test]
+fn subview_regions_have_a_checked_render_extent() {
+    let full = json!({"x": 0, "y": 0, "width": 8, "height": 4});
+    let right = json!({"x": 4, "y": 0, "width": 4, "height": 4});
+    let regions = checked_regions(&json!([full, right]), [8, 4]).unwrap();
+    assert_eq!(regions[1].origin.x, 4);
+    assert_eq!(regions[1].extent.width, 4);
+    for (name, bad) in [("width", 0u32), ("height", 5), ("x", 1), ("y", u32::MAX)] {
+        let mut changed = full.clone();
+        changed[name] = json!(bad);
+        assert!(checked_regions(&json!([changed]), [8, 4]).is_err());
+    }
+    assert!(checked_regions(&json!([]), [8, 4]).is_err());
+    assert!(checked_regions(&json!(vec![full; 17]), [8, 4]).is_err());
+}
+
 struct Graphics {
     frame: RenderFrame,
     bindings: RenderBindings,
     buffers: BTreeMap<String, wgpu::Buffer>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    subview: Option<(wgpu::Texture, wgpu::TextureView)>,
     display: Option<Display>,
     submissions: VecDeque<wgpu::SubmissionIndex>,
     lost: Arc<AtomicBool>,
@@ -86,12 +141,15 @@ impl Graphics {
         }))
         .map_err(|e| format!("graphics adapter: {e}"))?;
         let mut descriptor = wgpu::DeviceDescriptor::default();
-        let storage = &mut descriptor.required_limits.max_storage_buffers_per_shader_stage;
+        let storage = &mut descriptor
+            .required_limits
+            .max_storage_buffers_per_shader_stage;
         *storage = (*storage).max(
-            RenderFrame::storage_slots()?.min(adapter.limits().max_storage_buffers_per_shader_stage),
+            RenderFrame::storage_slots()?
+                .min(adapter.limits().max_storage_buffers_per_shader_stage),
         );
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
-            .map_err(|e| e.to_string())?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| e.to_string())?;
         let lost = Arc::new(AtomicBool::new(false));
         let signal = lost.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
@@ -156,6 +214,7 @@ impl Graphics {
             dimension: wgpu::TextureDimension::D2,
             format: TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
@@ -198,6 +257,7 @@ impl Graphics {
             buffers,
             texture,
             view,
+            subview: None,
             display,
             submissions: VecDeque::new(),
             lost,
@@ -232,6 +292,8 @@ impl Graphics {
         words: &assets::Words,
         dirty: &BTreeMap<String, usize>,
         present: bool,
+        regions: &[Region],
+        last: bool,
     ) -> Result<(), String> {
         self.check()?;
         if self.submissions.len() >= 2 {
@@ -250,10 +312,36 @@ impl Graphics {
             return self.finish();
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.frame
-            .draw_with_inputs(&mut encoder, &self.view, &self.bindings, words);
+        if regions.is_empty() {
+            self.frame
+                .draw_with_inputs(&mut encoder, &self.view, &self.bindings, words);
+        } else {
+            let (scratch, view) = self.subview.get_or_insert_with(|| {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Ink subview"),
+                    size: self.texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.texture.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                (texture, view)
+            });
+            self.frame
+                .draw_with_inputs(&mut encoder, view, &self.bindings, words);
+            for region in regions {
+                let mut src = scratch.as_image_copy();
+                let mut dst = self.texture.as_image_copy();
+                src.origin = region.origin;
+                dst.origin = region.origin;
+                encoder.copy_texture_to_texture(src, dst, region.extent);
+            }
+        }
         let mut drawable = None;
-        if let Some(screen) = &mut self.display {
+        if let Some(screen) = self.display.as_mut().filter(|_| last) {
             drawable = screen.acquire(&self.device)?;
             if let Some(dst) = &drawable {
                 screen.blit.copy(
@@ -372,6 +460,8 @@ pub struct Renderer {
     window: Option<Arc<Window>>,
     words: assets::Words,
     dirty: BTreeMap<String, usize>,
+    views: Vec<Subview>,
+    view_words: usize,
     draws: Vec<(u64, u64, Option<&'static str>)>,
 }
 impl Renderer {
@@ -395,6 +485,8 @@ impl Renderer {
             window,
             words,
             dirty: BTreeMap::new(),
+            views: Vec::new(),
+            view_words: 0,
             draws,
         })
     }
@@ -412,6 +504,19 @@ impl Renderer {
             .words
             .get_mut(name)
             .ok_or_else(|| format!("unknown buffer {name}"))?;
+        if let Some(view) = self.views.last_mut() {
+            if values.len() as u64 > self.host.buffers[name].size() / 4 {
+                return Err("upload exceeds declared buffer".into());
+            }
+            if values.len() > 16_777_216 - self.view_words {
+                return Err("subview upload budget exceeded".into());
+            }
+            let data = view.updates.entry(name.to_owned()).or_default();
+            data.resize(data.len().max(values.len()), 0);
+            data[..values.len()].copy_from_slice(values);
+            self.view_words += values.len();
+            return Ok(());
+        }
         stage_prefix(
             target,
             self.host.buffers[name].size() / 4,
@@ -420,19 +525,92 @@ impl Renderer {
             values,
         )
     }
-    pub fn submit(&mut self, present: bool) -> Result<(), String> {
-        if present {
-            for (vertices, instances, source) in &self.draws {
-                let count = source
-                    .map(|name| self.words[name][0] as u64)
-                    .unwrap_or(*instances);
-                if vertices * count > 67_108_864 {
-                    return Err("application draw exceeds vertex budget".into());
-                }
+    pub fn subview(&mut self, value: &Value) -> Result<(), String> {
+        if self.views.len() >= 7 {
+            return Err("too many application subviews".into());
+        }
+        self.views.push(Subview {
+            regions: checked_regions(value, dimensions())?,
+            updates: BTreeMap::new(),
+        });
+        Ok(())
+    }
+    pub fn render_command(&mut self, command: &crate::model::Command) -> Result<(), String> {
+        use crate::model::Command;
+        match command {
+            Command::Upload(name, words) => self.upload(name, words),
+            Command::Effect("Subview", value) => self.subview(value),
+            _ => Ok(()),
+        }
+    }
+    fn check_draws(&self) -> Result<(), String> {
+        for (vertices, instances, source) in &self.draws {
+            let count = source
+                .map(|name| self.words[name][0] as u64)
+                .unwrap_or(*instances);
+            if vertices * count > 67_108_864 {
+                return Err("application draw exceeds vertex budget".into());
             }
         }
-        self.host.draw(&self.words, &self.dirty, present)?;
+        Ok(())
+    }
+    pub fn submit(&mut self, present: bool) -> Result<(), String> {
+        self.submit_for_replay(present, false)
+    }
+    // A recovery check destroys the device after reading this frame, then
+    // submits it again without running another tick. Keep its base prefixes
+    // and subviews until that second submit, exactly as for a failed draw.
+    pub fn submit_for_replay(&mut self, present: bool, repeat: bool) -> Result<(), String> {
+        if present {
+            self.check_draws()?;
+        }
+        self.host.draw(
+            &self.words,
+            &self.dirty,
+            present,
+            &[],
+            self.views.is_empty(),
+        )?;
+        if !self.views.is_empty() {
+            // Retain just the pre-frame prefixes touched by subviews until
+            // presentation succeeds. Recovery can then retry the whole frame.
+            let mut saved = BTreeMap::new();
+            let result = self.draw_subviews(present, &mut saved);
+            if result.is_err() || repeat {
+                self.words.append(&mut saved);
+                return result;
+            }
+            self.views.clear();
+            self.view_words = 0;
+        }
         self.dirty.clear();
+        Ok(())
+    }
+    fn draw_subviews(&mut self, present: bool, saved: &mut assets::Words) -> Result<(), String> {
+        for (i, layer) in self.views.iter().enumerate() {
+            let mut dirty = BTreeMap::new();
+            for (name, data) in &layer.updates {
+                let prefix = self.words.get_mut(name).ok_or("unknown subview buffer")?;
+                saved.entry(name.clone()).or_insert_with(|| prefix.clone());
+                stage_prefix(
+                    prefix,
+                    self.host.buffers[name].size() / 4,
+                    &mut dirty,
+                    name,
+                    data,
+                )?;
+            }
+            if present {
+                self.check_draws()?;
+            }
+            self.host.draw(
+                &self.words,
+                &dirty,
+                present,
+                &layer.regions,
+                i + 1 == self.views.len(),
+            )?;
+        }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<(), String> {

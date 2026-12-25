@@ -41,6 +41,7 @@ const COMMANDS: &[&str] = &[
     "Prefetch",
     "Release",
     "Volume",
+    "Subview",
 ];
 
 #[derive(Deserialize, Clone)]

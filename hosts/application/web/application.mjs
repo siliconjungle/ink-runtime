@@ -30,6 +30,7 @@ export async function createApplication(canvas,options={}) {
   async function execute({type,value:v}) {
     switch(type) {
       case 'Upload': return device.upload(v);
+      case 'Subview': return device.subview(v);
       case 'Title': document.title=v;return;
       case 'PointerLock':
         if(v && document.pointerLockElement!==canvas)return canvas.requestPointerLock();

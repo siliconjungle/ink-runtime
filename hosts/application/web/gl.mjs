@@ -114,6 +114,27 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       return fb;
     }
     const surface=framebuffer(['surface']);
+    let composite;
+    function combine(regions,last){
+      if(!composite){
+        const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
+        gl.bindTexture(gl.TEXTURE_2D,texture);
+        gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,width,height);
+        const key=Symbol('composite');
+        textures.set(key,{texture});
+        composite=framebuffer([key]);
+        textures.delete(key);
+      }
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,composite);
+      for(const {x,y,width:w,height:h} of regions??[{x:0,y:0,width,height}])
+        gl.blitFramebuffer(x,y,x+w,y+h,x,y,x+w,y+h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      if(last){
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,composite);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,surface);
+        gl.blitFramebuffer(0,0,width,height,0,0,width,height,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      }
+    }
     const passes=frame.passes.map(p=>{
       const program=own(()=>gl.createProgram(),v=>gl.deleteProgram(v));
       gl.attachShader(program,shader(gl.VERTEX_SHADER,p.vertex));
@@ -160,7 +181,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         gl.bufferSubData(gl.UNIFORM_BUFFER,0,data);
         check();
       },
-      async draw(){
+      async draw(regions=null,last=true){
         check();gl.bindVertexArray(vao);
         // Naga negates clip Y to store logical row zero in GL row zero.
         // The reflection reverses winding before gl_FrontFacing is read.
@@ -190,6 +211,8 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         }
         gl.disable(gl.SCISSOR_TEST);
         if(depthBuffers.size){gl.disable(gl.DEPTH_TEST);gl.depthMask(true);}
+        if(regions||!last)combine(regions,last);
+        if(!last){check();return;}
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,surface);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
         gl.blitFramebuffer(0,0,width,height,0,height,width,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
         check();

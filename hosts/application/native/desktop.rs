@@ -212,6 +212,9 @@ impl Desktop {
                     "Upload",
                     self.renderer.as_mut().unwrap().upload(&name, &words),
                 ),
+                Command::Effect("Subview", regions) => {
+                    ("Subview", self.renderer.as_mut().unwrap().subview(&regions))
+                }
                 Command::Effect(kind, v) if self.trace.is_none() => (kind, self.execute(kind, &v)),
                 Command::Effect(..) => continue,
             };
