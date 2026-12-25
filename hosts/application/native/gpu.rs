@@ -85,9 +85,13 @@ impl Graphics {
             ..Default::default()
         }))
         .map_err(|e| format!("graphics adapter: {e}"))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| e.to_string())?;
+        let mut descriptor = wgpu::DeviceDescriptor::default();
+        let storage = &mut descriptor.required_limits.max_storage_buffers_per_shader_stage;
+        *storage = (*storage).max(
+            RenderFrame::storage_slots()?.min(adapter.limits().max_storage_buffers_per_shader_stage),
+        );
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
+            .map_err(|e| e.to_string())?;
         let lost = Arc::new(AtomicBool::new(false));
         let signal = lost.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
@@ -125,7 +129,8 @@ impl Graphics {
             .iter()
             .map(|(name, b)| (name.as_str(), b))
             .collect::<Vec<_>>();
-        let bindings = frame.bind(&device, &refs)?;
+        let mut bindings = frame.bind(&device, &refs)?;
+        bindings.track_writes();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Ink rendered frame"),
             size: wgpu::Extent3d {
@@ -221,6 +226,7 @@ impl Graphics {
             self.wait(previous)?;
         }
         for (name, &end) in dirty {
+            self.bindings.invalidate(name);
             self.queue
                 .write_buffer(&self.buffers[name], 0, &encode(&words[name][..end]));
         }
