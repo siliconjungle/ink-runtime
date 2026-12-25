@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use wgpu::{util::DeviceExt, BufferUsages, TextureFormat};
+use wgpu::{BufferUsages, TextureFormat};
 use winit::window::Window;
 
 fn dimensions() -> [u32; 2] {
@@ -105,20 +105,33 @@ impl Graphics {
         let [width, height] = dimensions();
         let frame = RenderFrame::new(&device, TextureFormat::Rgba8Unorm, [width, height], &[])?;
         let mut buffers = BTreeMap::new();
+        let mut scratch = vec![0; assets::UPLOAD_BYTES];
         for (name, prefix) in words {
             // Immutable tails already live in the verified package. Retain only
             // the draw-count word and any range the application has changed.
-            let source = assets::verified_buffer(name)?;
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let source = assets::WordBuffer::open(name)?;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(name),
-                contents: &source,
+                size: source.len as u64,
+                mapped_at_creation: true,
                 usage: BufferUsages::STORAGE
                     | BufferUsages::UNIFORM
                     | BufferUsages::COPY_SRC
                     | BufferUsages::COPY_DST,
             });
+            // Mapped GPU memory is write-only. Hash the same bytes sent to
+            // the buffer and bind it only after the complete file verifies.
+            let first = {
+                let mut view = buffer.get_mapped_range_mut(..).map_err(|e| e.to_string())?;
+                source.initialize(&mut scratch, |start, bytes| {
+                    view.slice(start..start + bytes.len())
+                        .copy_from_slice(bytes);
+                })
+            };
+            buffer.unmap();
+            let first = first?;
             if prefix.is_empty() {
-                prefix.push(u32::from_le_bytes(source[..4].try_into().unwrap()));
+                prefix.push(first);
             } else {
                 // On recovery this includes any uploads still pending at loss.
                 queue.write_buffer(&buffer, 0, &encode(prefix));

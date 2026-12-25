@@ -25,6 +25,11 @@ gilrs = "0.11"
 directories = "6"
 fs2 = "0.4"
 
+# Use the RustCrypto accelerated implementation for large native art
+# buffers on Apple Silicon. Other targets keep their default backend.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+sha2 = { version = "=0.10.9", features = ["asm"] }
+
 [features]
 application-proof = ["wgpu/counters"]
 vulkan-portability = ["wgpu/vulkan-portability"]

@@ -51,6 +51,16 @@ fn size(entry: &Value) -> Result<usize, String> {
         .ok_or("invalid asset size".into())
 }
 
+fn external(entry: &Value, len: usize) -> Result<std::fs::File, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = buffer_path(&exe, entry["sha256"].as_str().ok_or("missing buffer hash")?)?;
+    let file = std::fs::File::open(path).map_err(|e| format!("open asset buffer: {e}"))?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != len as u64 {
+        return Err("asset length".into());
+    }
+    Ok(file)
+}
+
 fn range(entry: &Value, start: usize, end: usize) -> Result<Cow<'static, [u8]>, String> {
     let len = size(entry)?;
     if start > end || end > len {
@@ -63,12 +73,7 @@ fn range(entry: &Value, start: usize, end: usize) -> Result<Cow<'static, [u8]>, 
         }
         return Ok(Cow::Borrowed(&data[start..end]));
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = buffer_path(&exe, entry["sha256"].as_str().ok_or("missing buffer hash")?)?;
-    let mut file = std::fs::File::open(path).map_err(|e| format!("open asset buffer: {e}"))?;
-    if file.metadata().map_err(|e| e.to_string())?.len() != len as u64 {
-        return Err("asset length".into());
-    }
+    let mut file = external(entry, len)?;
     file.seek(SeekFrom::Start(start as u64))
         .map_err(|e| e.to_string())?;
     let mut data = vec![0; end - start];
@@ -85,15 +90,77 @@ fn verified(entry: &Value) -> Result<Cow<'static, [u8]>, String> {
 }
 
 pub fn verify(name: &str) -> Result<(), String> {
+    if binding::EXTERNAL_BUFFERS && entry(name, None)?["kind"] == "buffer" {
+        return WordBuffer::open(name)?
+            .initialize(&mut vec![0; UPLOAD_BYTES], |_, _| {})
+            .map(drop);
+    }
     verified(entry(name, None)?).map(drop)
 }
 
-pub fn verified_buffer(name: &str) -> Result<Cow<'static, [u8]>, String> {
-    let data = verified(entry(name, Some("buffer"))?)?;
-    if data.is_empty() || data.len() % 4 != 0 {
+pub const UPLOAD_BYTES: usize = 256 * 1024;
+
+pub struct WordBuffer {
+    entry: &'static Value,
+    pub len: usize,
+    file: Option<std::fs::File>,
+}
+
+impl WordBuffer {
+    pub fn open(name: &str) -> Result<Self, String> {
+        let entry = entry(name, Some("buffer"))?;
+        let len = size(entry)?;
+        if len == 0 || len % 4 != 0 {
+            return Err("invalid word buffer".into());
+        }
+        let file = binding::EXTERNAL_BUFFERS
+            .then(|| external(entry, len))
+            .transpose()?;
+        Ok(Self { entry, len, file })
+    }
+
+    /// Write only to a private, unsubmitted destination. The caller must
+    /// discard it on error, including a mismatch in the very last block.
+    pub fn initialize(
+        self,
+        scratch: &mut [u8],
+        mut write: impl FnMut(usize, &[u8]),
+    ) -> Result<u32, String> {
+        if let Some(file) = self.file {
+            return copy_verified(file, self.len, &self.entry["sha256"], scratch, write);
+        }
+        let data = verified(self.entry)?;
+        write(0, &data);
+        Ok(u32::from_le_bytes(data[..4].try_into().unwrap()))
+    }
+}
+
+fn copy_verified(
+    mut source: impl Read,
+    len: usize,
+    hash: &Value,
+    scratch: &mut [u8],
+    mut write: impl FnMut(usize, &[u8]),
+) -> Result<u32, String> {
+    if scratch.len() < 4 || len < 4 {
         return Err("invalid word buffer".into());
     }
-    Ok(data)
+    let mut digest = Sha256::new();
+    let mut first = 0;
+    for start in (0..len).step_by(scratch.len()) {
+        let n = (len - start).min(scratch.len());
+        let block = &mut scratch[..n];
+        source.read_exact(block).map_err(|e| e.to_string())?;
+        if start == 0 {
+            first = u32::from_le_bytes(block[..4].try_into().unwrap());
+        }
+        digest.update(&*block);
+        write(start, block);
+    }
+    if *hash != format!("{:x}", digest.finalize()) {
+        return Err("asset integrity".into());
+    }
+    Ok(first)
 }
 
 pub fn stream(value: &Value) -> Result<Vec<u8>, String> {
@@ -135,6 +202,40 @@ pub fn buffers() -> Result<Words, String> {
         buffers.insert(name.to_owned(), Vec::new());
     }
     Ok(buffers)
+}
+
+#[test]
+fn buffer_upload_preserves_the_first_word_and_short_final_block() {
+    let bytes: Vec<u8> = (1..=28).collect();
+    for len in [4, 8, 12, 16, 20, 28] {
+        let input = &bytes[..len];
+        let hash = Value::from(format!("{:x}", Sha256::digest(input)));
+        let mut output = Vec::new();
+        let word = copy_verified(input, len, &hash, &mut [0; 8], |start, block| {
+            assert_eq!(start, output.len());
+            assert!(!block.is_empty() && block.len() <= 8);
+            output.extend_from_slice(block);
+        })
+        .unwrap();
+        assert_eq!(word, 0x04030201);
+        assert_eq!(input, output);
+    }
+}
+
+#[test]
+fn buffer_upload_rejects_short_and_corrupted_inputs() {
+    let bytes = [0x83; 20];
+    let hash = Value::from(format!("{:x}", Sha256::digest(bytes)));
+    let transfer = |input: &[u8]| copy_verified(input, bytes.len(), &hash, &mut [0; 8], |_, _| {});
+    for last in [0, 4, 8, 16, 19] {
+        assert!(transfer(&bytes[..last]).is_err());
+    }
+    for index in [0, 8, 19] {
+        let mut changed = bytes;
+        changed[index] ^= 0x80;
+        assert_eq!(transfer(&changed).unwrap_err(), "asset integrity");
+    }
+    assert!(copy_verified(&bytes[..], bytes.len(), &hash, &mut [], |_, _| {}).is_err());
 }
 
 #[test]
