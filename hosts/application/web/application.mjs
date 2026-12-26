@@ -10,6 +10,7 @@ export async function createApplication(canvas,options={}) {
   const queue=[];
   const start=performance.now();
   let input,device,model,raf,previous=null,running=false,closed=false,busy=null,overflow=false;
+  let timer;
   function emit(type,value) {
     if(closed)return;
     if(queue.length>=4096){overflow=true;return;}
@@ -21,6 +22,31 @@ export async function createApplication(canvas,options={}) {
     options.onFault?.(detail);
   }
   const audio=options.audio??new AudioHost(assets,emit);
+  // An application can ask for optional timing using a committed typed
+  // event. Replies use its completion token. Never start an observer on
+  // discovery, on replay, or for applications that did not opt in.
+  async function report(event){
+    const v=event.value;
+    if(options.live===false||v?.protocol!=='ink.frame.v1')return;
+    if(v.operation==='save'){
+      const {download}=await import('./frame-report.mjs');
+      download(v,manifest.title);
+      return;
+    }
+    const token=Number(v.token);
+    if(!Number.isSafeInteger(token)||token<0||token>0xffffffff)return;
+    const send=words=>emit('Completion',{token,result:{Ok:words}});
+    if(v.operation==='probe'){
+      const flag=new URLSearchParams(globalThis.location?.search??'').get('frame-report');
+      send([1,0,Number(flag==='1'||flag==='')]);
+    }else if(v.operation==='start'&&!timer){
+      const {createTimer}=await import('./frame-report.mjs');
+      if(!closed)timer=createTimer(device,send);
+    }else if(v.operation==='stop'){
+      timer?.close();
+      timer=null;
+    }
+  }
   async function completion(action,work) {
     let result;
     try {result={Ok:Array.from(await work())};}
@@ -65,7 +91,7 @@ export async function createApplication(canvas,options={}) {
     if(overflow){overflow=false;fault('Input','Event queue overflow');}
     return events;
   }
-  function pause(){running=false;cancelAnimationFrame(raf);previous=null;}
+  function pause(){running=false;cancelAnimationFrame(raf);previous=null;timer?.boundary();}
   async function advance(packet,retry=false) {
     if(closed||model.closed)throw new Error('Application has quit');
     if(busy)throw new Error('Application frame in progress');
@@ -84,7 +110,10 @@ export async function createApplication(canvas,options={}) {
       input?.poll();
       const dt=previous===null?0:Math.max(0,(time-previous)/1000);
       previous=time;
-      const result=await advance({sequence:Number(BigInt(model.version)&0xffffffffn),dt,events:drain()});
+      const sequence=Number(BigInt(model.version)&0xffffffffn);
+      timer?.begin(time,sequence);
+      const result=await advance({sequence,dt,events:drain()});
+      timer?.finish(manifest.render_size.width,manifest.render_size.height,canvas);
       options.onFrame?.(result);
       if(model.closed){await close();return;}
       schedule();
@@ -93,17 +122,25 @@ export async function createApplication(canvas,options={}) {
   function resume(){if(!running && !closed && !model.closed){running=true;schedule();}}
   async function close(){
     if(closed)return;
-    closed=true;pause();input?.close();
+    closed=true;pause();timer?.close();timer=null;input?.close();
     if(busy)await busy.catch(()=>{});
     device?.close();model?.close();assets.close();
     await Promise.allSettled([audio.close(),storage.close()]);
   }
   try{
     if(options.live!==false)document.title=manifest.title;
-    device=await createDevice(canvas,assets,{api:options.api,onDevice:available=>emit('Device',available),onFault:fault});
-    const onEvent=options.onEvent??(event=>canvas.dispatchEvent(new CustomEvent('ink-event',{detail:event,cancelable:true})));
+    device=await createDevice(canvas,assets,{api:options.api,onDevice:available=>{
+      timer?.boundary();emit('Device',available);
+    },onFault:fault});
+    const accept=options.onEvent??(event=>canvas.dispatchEvent(new CustomEvent('ink-event',{detail:event,cancelable:true})));
+    const onEvent=async event=>{
+      if(await accept(event)===false)return false;
+      if(event.value?.protocol==='ink.frame.v1'){
+        try{await report(event);}catch(e){fault('FrameReport',e.message??e);}
+      }
+    };
     model=await createModel({snapshot:options.snapshot,execute,onEvent,onFault:fault,
-      present:()=>device.flush(true),read:options.read});
+      present:()=>timer?timer.present():device.flush(true),read:options.read});
     if(options.live!==false)input=connectInput(canvas,emit,audio,fault);
     if(options.autostart!==false && options.live!==false)resume();
   }catch(e){await close();throw e;}

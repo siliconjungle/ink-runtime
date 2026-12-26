@@ -14,6 +14,7 @@ pub fn emit_web(web: &Path) -> LangResult<()> {
     copy!(
         "index.html",
         "application.mjs",
+        "frame-report.mjs",
         "model-host.mjs",
         "platform.mjs",
         "gamepad.mjs",

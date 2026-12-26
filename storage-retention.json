@@ -2,6 +2,22 @@
   "schema": 1,
   "keep": [
     {
+      "path": "src/application.rs",
+      "reason": "Bundle the browser application host and optional frame recorder."
+    },
+    {
+      "path": "hosts/application/web/application.mjs",
+      "reason": "Application execution, lifecycle and timing event handling."
+    },
+    {
+      "path": "hosts/application/web/frame-report.mjs",
+      "reason": "Opt-in browser frame timing and local report output."
+    },
+    {
+      "path": "tests/application-frame-report.mjs",
+      "reason": "Frame timing, cancellation, recovery and export regression checks."
+    },
+    {
       "path": "tests/application-word-textures.mjs",
       "reason": "Web application word transfers, backend selection, and recovery coverage."
     },

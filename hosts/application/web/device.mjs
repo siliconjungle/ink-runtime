@@ -19,7 +19,7 @@ export function checkedRegions(regions) {
 }
 
 
-async function gpuFrame(canvas,words,adapter,notify) {
+async function gpuFrame(canvas,words,adapter,notify,wordsInFlight) {
   const format=navigator.gpu.getPreferredCanvasFormat();
   const request=render.renderDeviceOptions?.(adapter.limits,width,height)??{};
   const device=await adapter.requestDevice(request);
@@ -47,6 +47,9 @@ async function gpuFrame(canvas,words,adapter,notify) {
         (indices.has(name)?GPUBufferUsage.INDEX:0);
       buffers[name]=own(device.createBuffer({size:data.byteLength,usage,label:name}));
     }
+    // The initial copies cover all earlier edits. Seeding can yield between
+    // chunks, so writes during recovery must still reach the next flush.
+    wordsInFlight.clear();
     await seedBuffers(device.queue,buffers,words,()=>closed);
     const bindings=frame.bind(buffers,words,true);
     const copies=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC;
@@ -110,6 +113,16 @@ async function gpuFrame(canvas,words,adapter,notify) {
   } catch(error) {close();throw error;}
 }
 
+// Compare the words Uint32Array.set would store, including signed inputs.
+// Reject changes near the middle or end of a large stream cheaply. Only a
+// complete comparison can elide a write: command storage may be reused.
+function samePrefix(array,values,length) {
+  if(length>=64 && (array[length-1]!== (values[length-1]>>>0) ||
+                    array[length>>>1]!== (values[length>>>1]>>>0)))return false;
+  for(let i=0;i<length;i++)if(array[i]!== (values[i]>>>0))return false;
+  return true;
+}
+
 export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFault=()=>{},budgets={}}={}) {
   const allowed=manifest.web_graphics;
   if(!['auto','webgpu','webgl2'].includes(api) || (api!=='auto' && allowed!=='both' && api!==allowed))throw new Error('Graphics API not in application bundle');
@@ -119,6 +132,28 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   const wordsInFlight=new Map();
   function dirty(name,length){
     if(length>(wordsInFlight.get(name)??0))wordsInFlight.set(name,length);
+  }
+  function writePrefix(name,array,values){
+    const length=values.length;
+    if(Array.isArray(values)){
+      // Read array elements once, even for accessors and coercible values.
+      // After the first difference only a copy of the suffix is needed.
+      for(let i=0;i<length;i++){
+        const word=values[i]>>>0;
+        if(array[i]===word)continue;
+        dirty(name,length);
+        array[i]=word;
+        for(i++;i<length;i++)array[i]=values[i];
+        break;
+      }
+      return;
+    }
+    // Keep native overlapping-copy semantics. Shared memory can change
+    // during comparison, so also leave it on the unconditional set path.
+    if(length && ArrayBuffer.isView(values) && values.buffer instanceof ArrayBuffer &&
+       values.buffer!==array.buffer && samePrefix(array,values,length))return;
+    array.set(values);
+    dirty(name,length);
   }
   const views=[];
   let viewWords=0;
@@ -161,13 +196,14 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
       const selected=adapter??await navigator.gpu?.requestAdapter();
       if(!selected)throw new Error('WebGPU adapter unavailable during recovery');
       adapter=null;
-      ready=await gpuFrame(canvas,words,selected,onLoss);
+      ready=await gpuFrame(canvas,words,selected,onLoss,wordsInFlight);
     }else{
       if(context.isContextLost())throw new Error('WebGL2 context is still lost');
       ready=createGLFrame(context,width,height,words,budgets);
+      wordsInFlight.clear();
     }
     if(closed||generation!==token){ready.close();throw new Error('Stale graphics initialization');}
-    active=ready;wordsInFlight.clear();
+    active=ready;
     if(lost){lost=false;onDevice(true,'restored');}
   }
   function recover(){
@@ -206,10 +242,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
         if(previous&&values.length<=previous.length)previous.set(values);
         else uploads.set(name,Uint32Array.from(values));
         viewWords+=values.length;
-      }else{
-        array.set(values);
-        dirty(name,values.length);
-      }
+      }else writePrefix(name,array,values);
     },
     async flush(present=false) {
       if(closed)throw new Error('Closed renderer');
@@ -221,10 +254,8 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
       const n=layers?.length??0;
       for(let i=0;i<=n;i++){
         const layer=i===0?null:layers[i-1];
-        if(layer)for(const [name,data] of layer.uploads){
-          words[name].set(data);
-          dirty(name,data.length);
-        }
+        // A view may restore the base values after an intervening view.
+        if(layer)for(const [name,data] of layer.uploads)writePrefix(name,words[name],data);
         if(!target||target!==active)continue;
         for(const [name,length] of wordsInFlight){
           const data=words[name];

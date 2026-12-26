@@ -103,9 +103,16 @@ test('prefix uploads and context restoration keep the latest complete bank and z
   t.after(()=>device.close());
   assert.deepEqual([...gl.banks[0]],[9,...initial,0,0]);
   const upload=words=>device.upload({name:'bank',words});
-  upload([1,2,3,4,5]);upload([7]);upload([]);
+  gl.writes.length=0;
+  upload(initial);upload([11,12]);
   await device.flush(false);
+  assert.equal(gl.writes.length,0);
+  upload([1,2,3,4,5]);upload([7]);upload([]);
+  upload([7,2,3,4,5,16]);
+  await device.flush(false);
+  assert.equal(gl.writes.reduce((n,w)=>n+w.count,0),initial.length);
   assert.deepEqual([...gl.banks[0]],[9,7,2,3,4,5,16,17,18,19,0,0]);
+  assert.deepEqual([...initial],[11,12,13,14,15,16,17,18,19]);
   assert.throws(()=>upload(new Uint32Array(10)),/outside declared buffer/);
   canvas.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
   assert(!device.available);
@@ -115,4 +122,8 @@ test('prefix uploads and context restoration keep the latest complete bank and z
   assert(device.available);
   assert.equal(loads,1);
   assert.deepEqual([...gl.banks[1]],[9,6,0,3,4,5,16,17,18,19,0,0]);
+  gl.writes.length=0;
+  upload([6,0,3,4,5]);
+  await device.flush(false);
+  assert.equal(gl.writes.length,0);
 });

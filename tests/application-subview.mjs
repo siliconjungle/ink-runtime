@@ -7,34 +7,35 @@ import {pathToFileURL} from 'node:url';
 
 // Record WebGPU copies in order, including acquire and submit boundaries.
 // Use the real application device and queue with a tiny solid-color frame.
-async function fixture(t) {
+async function fixture(t,source=new Uint32Array(4)) {
   const root=await mkdtemp(join(tmpdir(),'ink-subview-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   for(const file of ['device.mjs','queue.mjs','gl.mjs'])
     await copyFile(new URL('../hosts/application/web/'+file,import.meta.url),join(root,file));
   for(const [file,code] of Object.entries({
     manifest:'export default {render_size:{width:8,height:4},web_graphics:"webgpu",frame:{passes:[]}};',
-    assets:'export async function sourceWords(){return {color:new Uint32Array(4)}}',
+    assets:'export async function sourceWords({source}){return {color:source}}',
     // Any eager evaluation on this WebGPU path would parse all GLSL too.
     stages:'throw new Error("WebGPU imported WebGL stages"); export default {}',
     render:`export async function createRenderFrame(){
-      return {bind:b=>b,close(){},draw(encoder,target,{color}){
+      return {bind:b=>({...b,invalidate:name=>b[name].invalidations.push(name)}),close(){},draw(encoder,target,{color}){
         encoder.paint(target,color[0]+color[1]);
       }};
     }`,
   }))await writeFile(join(root,file+'.mjs'),code);
   const {createDevice,checkedRegions}=await import(pathToFileURL(join(root,'device.mjs')));
   const screen=new Uint32Array(32);
-  const history=[],writes=[];
-  let acquisitions=0;
+  const history=[],writes=[],invalidations=[];
+  let acquisitions=0,lose;
   const device={
-    lost:new Promise(()=>{}),destroy(){},addEventListener(){},pushErrorScope(){},popErrorScope(){},
+    get lost(){return new Promise(resolve=>{lose=resolve;});},
+    destroy(){},addEventListener(){},pushErrorScope(){},popErrorScope(){},
     queue:{
       writeBuffer(buffer,offset,words){writes.push([...words]);buffer.set(words,offset/4);},
       submit(commands){for(const run of commands)run();},
       async onSubmittedWorkDone(){},
     },
-    createBuffer({size}){return Object.assign(new Uint32Array(size/4),{destroy(){}});},
+    createBuffer({size}){return Object.assign(new Uint32Array(size/4),{invalidations,destroy(){}});},
     createTexture({size}){return Object.assign(new Uint32Array(size.width*size.height),
       {destroy(){},createView(){return this;}});},
     createCommandEncoder(){
@@ -62,11 +63,109 @@ async function fixture(t) {
   const canvas={getContext:()=>({
     configure(){},unconfigure(){},getCurrentTexture(){acquisitions++;return screen;},
   })};
-  const renderer=await createDevice(canvas,{});
+  const renderer=await createDevice(canvas,{source});
   t.after(()=>renderer.close());
-  return {renderer,screen,history,writes,acquired:()=>acquisitions,checkedRegions,
+  return {renderer,screen,history,writes,invalidations,acquired:()=>acquisitions,checkedRegions,
+    lose:()=>lose({reason:'device loss'}),
     upload:words=>renderer.upload({name:'color',words})};
 }
+
+test('matching prefixes preserve prepared data and never clear or inflate a pending write',async t=>{
+  const {renderer,history,upload,writes,invalidations}=await fixture(t,Uint32Array.of(9,5,2,7));
+  upload([9,5]);
+  upload(Uint32Array.of(9,5,2,7));
+  await renderer.flush(true);
+  assert.deepEqual(invalidations,[]);
+  upload([4,3,8]);
+  upload(Uint32Array.of(4,3));
+  upload([6]);
+  upload([6,3,8,7]);
+  await renderer.flush(true);
+  upload(Uint32Array.of(1));
+  upload(Uint32Array.of(1,3,8,7));
+  await renderer.flush(false);
+  upload([1,3,8,7]);
+  await renderer.flush(true);
+  assert.deepEqual(writes,[[9,5,2,7],[6,3,8],[1]]);
+  assert.deepEqual(history,[14,9,4]);
+  assert.deepEqual(invalidations,['color','color']);
+});
+
+test('compare the resulting uint32 words and read ordinary array elements once',async t=>{
+  const {renderer,upload,writes}=await fixture(t);
+  const high=0xffffffff;
+  let reads=0;
+  upload([0,0x100000007,0,NaN]);
+  await renderer.flush();
+  const values=[0,7,-0,Infinity];
+  Object.defineProperty(values,0,{get(){reads++;return -1;}});
+  upload(values);
+  await renderer.flush();
+  upload(Int32Array.of(-1,7,0,0));
+  upload(Float64Array.of(0x1ffffffff,7.98,-0,NaN));
+  upload([high,7,0,-0.2]);
+  await renderer.flush();
+  assert.equal(reads,1);
+  assert.deepEqual(writes,[[0,0,0,0],[0,7,0,0],[high,7,0,0]]);
+});
+
+test('reused typed views detect a single changed word anywhere in the prefix',async t=>{
+  const source=new Uint32Array(257);
+  const {renderer,upload,writes,invalidations}=await fixture(t,source);
+  const backing=new Uint32Array(262);
+  const view=backing.subarray(3,260);
+  for(const index of [256,128,221,0]){
+    upload(view);
+    await renderer.flush();
+    backing[3+index]++;
+    upload(view);
+    await renderer.flush();
+    assert.deepEqual(writes.at(-1),[...view]);
+  }
+  // Even an overlapping source must copy as if from a snapshot.
+  const expected=source.slice(1);
+  upload(source.subarray(1));
+  await renderer.flush();
+  assert.deepEqual(writes.at(-1),[...expected]);
+  assert.equal(writes.length,6);
+  assert.equal(invalidations.length,5);
+});
+
+test('compare subviews at draw time after snapshotting borrowed storage',async t=>{
+  const {renderer,history,writes,invalidations,upload}=await fixture(t);
+  const box=[{x:0,y:0,width:1,height:1}];
+  const data=Uint32Array.of(2,3);
+  upload(data);
+  renderer.subview(box);
+  upload(data);
+  data[1]=4;
+  renderer.subview(box);
+  upload(data);
+  data[1]=3;
+  renderer.subview(box);
+  upload(data);
+  upload([2]);
+  data.fill(99);
+  await renderer.flush(true);
+  assert.deepEqual(history,[5,5,6,5]);
+  assert.deepEqual(writes,[[0,0,0,0],[2,3],[2,4],[2,3]]);
+  assert.equal(invalidations.length,3);
+});
+
+test('recovery seeds pending edits and keeps newer writes made after the seed',async t=>{
+  const {renderer,history,writes,invalidations,upload,lose}=await fixture(t);
+  upload([1,2,3]);
+  renderer.hardware.popErrorScope=async()=>{upload([7,8]);};
+  lose();
+  await Promise.resolve();
+  assert(!renderer.available);
+  await renderer.recover();
+  upload([7,8,3]);
+  await renderer.flush(true);
+  assert.deepEqual(history,[15]);
+  assert.deepEqual(writes,[[0,0,0,0],[1,2,3,0],[7,8]]);
+  assert.deepEqual(invalidations,['color']);
+});
 
 test('the GPU receives only the dirty prefix while later draws retain the tail',async t=>{
   const {renderer,history,upload,writes}=await fixture(t);
