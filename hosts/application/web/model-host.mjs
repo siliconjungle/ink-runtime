@@ -1,5 +1,6 @@
 // The tags mirror std:application. Ink sums use nested Result and named payloads.
 import manifest from './manifest.mjs';
+import {storageBytes} from './platform.mjs';
 const basic = ['Key','Pointer','Button','Wheel','Resize','Focus','Text','Completion','Fault','Close'];
 const extended = ['Basic','Visible','PointerLocked','Controller','Axis','PadButton','Asset','Device','AudioEnded'];
 const commands = ['Upload','Title','PointerLock','CursorVisible','Quit','Play','Stop','Store','Load','Stream','Prefetch','Release','Volume','Subview'];
@@ -66,7 +67,7 @@ async function open(snapshot,read) {
     // Each byte of a Load completion is one u32 node. Allow one full
     // storage record plus the bounded event packet and its sum tags.
     // Keep the generic state API and the depth limit unchanged.
-    const invoke=state.bind(manifest.step,{inputLimits:{nodes:2*1024*1024+4096*32}});
+    const invoke=state.bind(manifest.step,{inputLimits:{nodes:storageBytes+4096*32}});
     return {invoke,outbox:()=>state.outbox,
       ack:e=>state.acknowledgeThrough(e.commit,e.position),checkpoint:()=>state.checkpoint(),
       version:()=>state.version,dispose(){}};

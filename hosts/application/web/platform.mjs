@@ -5,7 +5,7 @@ import {digest} from './assets.mjs';
 
 const keyPattern=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/;
 // Per stored record, independent of texture and asset streaming chunk sizes.
-const storageBytes=2*1024*1024;
+export const storageBytes=4*1024*1024;
 export function checkKey(key) {
   if(!keyPattern.test(key)||key.includes('..')) throw new Error('Invalid storage key');
 }

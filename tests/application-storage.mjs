@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-const max=2*1024*1024;
+const max=4*1024*1024;
 async function fixture(t) {
   const dir=await mkdtemp(join(tmpdir(),'ink-app-store-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -45,7 +45,7 @@ test('full-size record round trip, failed replacements and recovery',async t=>{
   const full=new Uint8Array(max).fill(255);
   full[0]=0;
   await storage.store('world',full);
-  await assert.rejects(storage.store('world',new Uint8Array(max+1)),/2097152/);
+  await assert.rejects(storage.store('world',new Uint8Array(max+1)),/4194304/);
   for(const value of [-1,256,1.5])await assert.rejects(storage.store('world',[value]));
   assert.deepEqual(await storage.load('world'),{bytes:full,recovered:false});
   await storage.store('world',[7]);
@@ -54,6 +54,16 @@ test('full-size record round trip, failed replacements and recovery',async t=>{
   assert.deepEqual(await storage.load('world'),{bytes:full,recovered:true});
   records.get('world').previous.bytes[max-1]^=1;
   await assert.rejects(storage.load('world'),/No valid storage generation/);
+});
+
+test('previous 2 MiB record remains recoverable across a larger replacement',async t=>{
+  const {records,storage}=await fixture(t);
+  const previous=new Uint8Array(2*1024*1024).fill(19);
+  await storage.store('map',previous);
+  await storage.store('map',new Uint8Array(max).fill(47));
+  assert.deepEqual(await storage.load('map',{previous:true}),{bytes:previous,recovered:true});
+  records.get('map').current.bytes[max-1]^=1;
+  assert.deepEqual(await storage.load('map'),{bytes:previous,recovered:true});
 });
 
 test('JS application step admits a complete record with its timed event envelope',async t=>{
