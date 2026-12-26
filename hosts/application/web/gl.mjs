@@ -66,6 +66,31 @@ function drawIndexed(gl,bank,packet,base) {
   }
 }
 
+// Texel zero is the logical word count. Initialize it and the unused tail
+// just once per allocation, including on recovery. The retained device words
+// are already contiguous, so transfer the first row, body and tail directly.
+// WebGL2's typed-array srcOffset counts elements relative to the view.
+function wordUploader(gl,texture,length,width,boundary) {
+  const first=width-1;
+  const rows=Math.floor((length-first)/width);
+  const end=first+rows*width,tail=length-end;
+  // Keep each large upload within an 8 MiB transfer window.
+  const stripe=Math.max(1,Math.floor(2097152/width));
+  boundary[0]=length;
+  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,1,1,gl.RED_INTEGER,gl.UNSIGNED_INT,boundary);
+  if(tail)gl.texSubImage2D(gl.TEXTURE_2D,0,tail,rows+1,width-tail,1,gl.RED_INTEGER,gl.UNSIGNED_INT,boundary,1);
+  return words=>{
+    if(words.length!==length)throw new Error('Storage allocation size changed');
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    if(first)gl.texSubImage2D(gl.TEXTURE_2D,0,1,0,first,1,gl.RED_INTEGER,gl.UNSIGNED_INT,words);
+    for(let i=0;i<rows;i+=stripe){
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,i+1,width,Math.min(stripe,rows-i),
+        gl.RED_INTEGER,gl.UNSIGNED_INT,words,first+i*width);
+    }
+    if(tail)gl.texSubImage2D(gl.TEXTURE_2D,0,0,rows+1,tail,1,gl.RED_INTEGER,gl.UNSIGNED_INT,words,end);
+  };
+}
+
 export function createGLFrame(gl,width,height,words,budgets={}) {
   const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),budgets.maxTextureDimension2D??Infinity);
   const frames=[manifest.frame,manifest.frame.fallback];
@@ -119,6 +144,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       }
     }
     const packedWords=new Map();
+    let boundary=new Uint32Array(1);
     for(const [name,data] of Object.entries(words)){
       if((elements.has(name)||packets.has(name))&&!frame.passes.some(p=>p.bindings.some(b=>b.source===name)))continue;
       if(storage.has(name)){
@@ -129,13 +155,8 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         gl.texStorage2D(gl.TEXTURE_2D,1,gl.R32UI,w,h);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-        const padded=new Uint32Array(w*h);
-        const update=words=>{
-          if(words.length!==data.length)throw new Error('Storage allocation size changed');
-          padded[0]=data.length;padded.set(words,1);
-          gl.bindTexture(gl.TEXTURE_2D,texture);
-          gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,w,h,gl.RED_INTEGER,gl.UNSIGNED_INT,padded);
-        };
+        if(h>1 && boundary.length<w)boundary=new Uint32Array(w);
+        const update=wordUploader(gl,texture,data.length,w,boundary);
         update(data);packedWords.set(name,update);
         textures.set(name,{texture,w,h});
         continue;

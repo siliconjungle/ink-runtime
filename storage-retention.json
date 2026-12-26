@@ -2,6 +2,10 @@
   "schema": 1,
   "keep": [
     {
+      "path": "tests/application-word-textures.mjs",
+      "reason": "Web application word transfers, backend selection, and recovery coverage."
+    },
+    {
       "path": "hosts/application/native/assets.rs",
       "reason": "Required source for indexed triangle rendering and application buffer validation."
     },

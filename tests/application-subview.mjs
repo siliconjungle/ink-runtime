@@ -15,7 +15,8 @@ async function fixture(t) {
   for(const [file,code] of Object.entries({
     manifest:'export default {render_size:{width:8,height:4},web_graphics:"webgpu",frame:{passes:[]}};',
     assets:'export async function sourceWords(){return {color:new Uint32Array(4)}}',
-    stages:'export default {}',
+    // Any eager evaluation on this WebGPU path would parse all GLSL too.
+    stages:'throw new Error("WebGPU imported WebGL stages"); export default {}',
     render:`export async function createRenderFrame(){
       return {bind:b=>b,close(){},draw(encoder,target,{color}){
         encoder.paint(target,color[0]+color[1]);

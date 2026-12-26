@@ -31,12 +31,12 @@ async function fixture(t,passes,words) {
 // window. Keep a snapshot of each draw so later uploads cannot change it.
 function recordGL(){
   const calls=[],sources=[],buffers=[],deleted=[],textures=[];
-  let current,base;
+  let current,base,texture;
   const create=()=>({});
   const gl={
     calls,sources,buffers,deleted,textures,
     ELEMENT_ARRAY_BUFFER:1,UNIFORM_BUFFER:2,UNSIGNED_INT:3,TRIANGLES:4,
-    NO_ERROR:0,FRAMEBUFFER_COMPLETE:1,
+    NO_ERROR:0,FRAMEBUFFER_COMPLETE:1,R32UI:2,
     getParameter:()=>4096,getError:()=>0,isContextLost:()=>false,
     createShader:create,createProgram:create,createVertexArray:create,createTexture:create,
     createFramebuffer:create,checkFramebufferStatus:()=>1,
@@ -49,14 +49,23 @@ function recordGL(){
     bindBuffer(target,b){assert.equal(target,gl.ELEMENT_ARRAY_BUFFER);current=b;},
     bufferData(_,bytes){current.data=new Uint32Array(bytes/4);},
     bufferSubData(_,offset,data,start,length){current.data.set(data.subarray(start,start+length),offset/4);},
-    texSubImage2D(...args){textures.push(Array.from(args.at(-1)));},
+    bindTexture(_,value){texture=value;},
+    texStorage2D(_,levels,format,w,h){
+      if(format!==gl.R32UI)return;
+      texture.width=w;
+      texture.words=new Uint32Array(w*h);
+      textures.push(texture.words);
+    },
+    texSubImage2D(target,level,x,y,w,h,format,type,data,start=0){
+      for(let i=0;i<h;i++)texture.words.set(data.subarray(start+i*w,start+(i+1)*w),(y+i)*texture.width+x);
+    },
     drawElementsInstanced(mode,count,type,offset,n){
       assert.equal(mode,gl.TRIANGLES);assert.equal(type,gl.UNSIGNED_INT);
       calls.push([base,n,...current.data.slice(offset/4,offset/4+count)]);
     },
     drawArraysInstanced(...args){calls.push(['arrays',...args]);},
   };
-  for(const fn of ('bindVertexArray deleteVertexArray bindTexture texStorage2D texParameteri deleteTexture '+
+  for(const fn of ('bindVertexArray deleteVertexArray texParameteri deleteTexture '+
     'deleteFramebuffer bindFramebuffer framebufferTexture2D drawBuffers deleteProgram attachShader '+
     'compileShader deleteShader linkProgram useProgram disable enable blendFunc blendEquation frontFace '+
     'viewport scissor blitFramebuffer').split(' '))gl[fn]=()=>{};
@@ -94,9 +103,10 @@ test('index uploads cross the expansion window and refresh a shared word texture
   const words={faces,jobs,other:Uint32Array.of(0x00090008,10),small:Uint32Array.of(1,3,1,0,3,0)};
   const {frame,gl}=await fixture(t,[bound,other],words);
   await frame.draw();
+  assert.equal(gl.textures[0][65537],0x00070006);
   faces[65536]=0xffff000a;
   frame.upload('faces',faces);
   await frame.draw();
   assert.deepEqual(gl.calls,[[1,1,5,6,7],[3,1,8,9,10],[1,1,5,10,65535],[3,1,8,9,10]]);
-  assert.equal(gl.textures[1][65537],0xffff000a);
+  assert.equal(gl.textures[0][65537],0xffff000a);
 });

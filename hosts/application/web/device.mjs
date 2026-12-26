@@ -1,7 +1,6 @@
 import manifest from './manifest.mjs';
 import {drain,seedBuffers,submissionWindow} from './queue.mjs';
 import * as render from './render.mjs';
-import {createGLFrame} from './gl.mjs';
 import {sourceWords} from './assets.mjs';
 
 const {width,height}=manifest.render_size;
@@ -130,6 +129,9 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   if(!adapter&&(api==='webgpu'||allowed==='webgpu'))throw new Error('No WebGPU adapter');
   api=adapter?'webgpu':'webgl2';
 
+  // A combined bundle can carry hundreds of translated stages. Keep the
+  // GLSL module graph out of WebGPU startup and reuse it on GL recovery.
+  const createGLFrame=api==='webgl2'?(await import('./gl.mjs')).createGLFrame:null;
   const abort=new AbortController();
   if(api==='webgl2') {
     context=canvas.getContext('webgl2',{antialias:false,alpha:false,depth:false,stencil:false,preserveDrawingBuffer:true});
