@@ -2,6 +2,22 @@
   "schema": 1,
   "keep": [
     {
+      "path": "hosts/application/native/assets.rs",
+      "reason": "Required source for indexed triangle rendering and application buffer validation."
+    },
+    {
+      "path": "hosts/application/native/gpu.rs",
+      "reason": "Required source for indexed triangle rendering and application buffer validation."
+    },
+    {
+      "path": "hosts/application/web/gl.mjs",
+      "reason": "Required source for indexed triangle rendering and application buffer validation."
+    },
+    {
+      "path": "tests/application-indexed-gl.mjs",
+      "reason": "Regression checks for indexed draws, bounds and partial packet updates."
+    },
+    {
       "path": "hosts/application/web/assets.mjs",
       "reason": "Bounded verified asset reads for render hosts."
     },

@@ -2,7 +2,7 @@ use crate::{binding, manifest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
 pub fn entry(name: &str, kind: Option<&str>) -> Result<&'static Value, String> {
@@ -184,24 +184,62 @@ pub fn stream(value: &Value) -> Result<Vec<u8>, String> {
     Ok(data[offset - start..offset - start + n].to_vec())
 }
 pub type Words = BTreeMap<String, Vec<u32>>;
-pub fn buffers() -> Result<Words, String> {
-    let mut used = BTreeSet::new();
-    let root = &manifest()["frame"];
+
+#[derive(Default)]
+pub struct BufferUse {
+    pub index16: bool,
+    pub packets: bool,
+}
+
+// Packet and index sources are pass inputs even if neither entry point
+// references them. Merge uses across the selected and fallback frames so
+// device recovery can select either without losing part of a packet.
+fn frame_buffers(root: &Value) -> Result<BTreeMap<&str, BufferUse>, String> {
+    let mut used = BTreeMap::<&str, BufferUse>::new();
     for frame in std::iter::once(root).chain(root.get("fallback")) {
         for pass in frame["passes"].as_array().unwrap() {
             for binding in pass["bindings"].as_array().unwrap() {
                 if !matches!(binding["resource"].as_str(), Some("FloatTexture" | "UintTexture")) {
-                    used.insert(binding["source"].as_str().unwrap());
+                    used.entry(binding["source"].as_str().unwrap()).or_default();
                 }
+            }
+            let draw = &pass["draw"];
+            if let Some(indices) = draw["index16"].as_str() {
+                let packets = draw["packed_count"].as_str().ok_or("missing indexed draw packets")?;
+                used.entry(indices).or_default().index16 = true;
+                used.entry(packets).or_default().packets = true;
             }
         }
     }
-    let mut buffers = BTreeMap::new();
-    for name in used {
-        entry(name, Some("buffer"))?;
-        buffers.insert(name.to_owned(), Vec::new());
-    }
-    Ok(buffers)
+    Ok(used)
+}
+
+pub fn buffers() -> Result<BTreeMap<&'static str, BufferUse>, String> {
+    frame_buffers(&manifest()["frame"])
+}
+
+#[test]
+fn indexed_inputs_include_unbound_sources_and_merge_fallback_roles() {
+    let mut frame = serde_json::json!({
+        "passes": [
+            {"bindings": [], "draw": {"index16": "mesh", "packed_count": "rows"}},
+            {"bindings": [
+                {"resource": "ReadOnlyStorage", "source": "plain"},
+                {"resource": "FloatTexture", "source": "image"}
+            ], "draw": {"packed_count": "plain"}}
+        ],
+        "fallback": {"passes": [
+            {"bindings": [], "draw": {"index16": "small", "packed_count": "mesh"}}
+        ]}
+    });
+    let used = frame_buffers(&frame).unwrap();
+    assert_eq!(used.len(), 4);
+    assert!(used["mesh"].index16 && used["mesh"].packets);
+    assert!(used["rows"].packets && !used["rows"].index16);
+    assert!(used["small"].index16 && !used["small"].packets);
+    assert!(!used["plain"].index16 && !used["plain"].packets);
+    frame["passes"][0]["draw"]["packed_count"] = Value::Null;
+    assert!(frame_buffers(&frame).is_err());
 }
 
 #[test]

@@ -127,6 +127,21 @@ struct Graphics {
     queue: wgpu::Queue,
     _instance: wgpu::Instance,
 }
+
+// Upload blocks and the final verified asset length are word-aligned. Keep
+// every row a future header-only write may expose, including when n starts
+// at zero. Never mirror the large immutable index stream on the CPU.
+fn retain_packet_block(retained: &mut Vec<u32>, bytes: &[u8], limit: usize) {
+    debug_assert_eq!(bytes.len() % 4, 0);
+    let remaining = limit.saturating_sub(retained.len());
+    retained.extend(
+        bytes
+            .chunks_exact(4)
+            .take(remaining)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap())),
+    );
+}
+
 impl Graphics {
     fn new(window: Option<&Arc<Window>>, words: &mut assets::Words) -> Result<Self, String> {
         let instance =
@@ -164,37 +179,48 @@ impl Graphics {
         let frame = RenderFrame::new(&device, TextureFormat::Rgba8Unorm, [width, height], &[])?;
         let mut buffers = BTreeMap::new();
         let mut scratch = vec![0; assets::UPLOAD_BYTES];
-        for (name, prefix) in words {
-            // Immutable tails already live in the verified package. Retain only
-            // the draw-count word and any range the application has changed.
+        for (name, role) in assets::buffers()? {
+            let prefix = words.entry(name.to_owned()).or_default();
+            let capture = role.packets && prefix.is_empty();
+            let mut packets = Vec::new();
             let source = assets::WordBuffer::open(name)?;
+            let mut usage = BufferUsages::STORAGE
+                | BufferUsages::UNIFORM
+                | BufferUsages::COPY_SRC
+                | BufferUsages::COPY_DST;
+            if role.index16 {
+                usage |= BufferUsages::INDEX;
+            }
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(name),
                 size: source.len as u64,
                 mapped_at_creation: true,
-                usage: BufferUsages::STORAGE
-                    | BufferUsages::UNIFORM
-                    | BufferUsages::COPY_SRC
-                    | BufferUsages::COPY_DST,
+                usage,
             });
             // Mapped GPU memory is write-only. Hash the same bytes sent to
             // the buffer and bind it only after the complete file verifies.
             let first = {
                 let mut view = buffer.get_mapped_range_mut(..).map_err(|e| e.to_string())?;
                 source.initialize(&mut scratch, |start, bytes| {
+                    if capture {
+                        retain_packet_block(&mut packets, bytes, RenderFrame::MAX_INDEXED16_WORDS);
+                    }
                     view.slice(start..start + bytes.len())
                         .copy_from_slice(bytes);
                 })
             };
             buffer.unmap();
             let first = first?;
-            if prefix.is_empty() {
+            if capture {
+                *prefix = packets;
+            } else if prefix.is_empty() {
+                // Other immutable tails live in the verified package.
                 prefix.push(first);
             } else {
                 // On recovery this includes any uploads still pending at loss.
                 queue.write_buffer(&buffer, 0, &encode(prefix));
             }
-            buffers.insert(name.clone(), buffer);
+            buffers.insert(name.to_owned(), buffer);
         }
         let refs = buffers
             .iter()
@@ -314,7 +340,7 @@ impl Graphics {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if regions.is_empty() {
             self.frame
-                .draw_with_inputs(&mut encoder, &self.view, &self.bindings, words);
+                .draw_with_inputs(&mut encoder, &self.view, &self.bindings, words)?;
         } else {
             let (scratch, view) = self.subview.get_or_insert_with(|| {
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -331,7 +357,7 @@ impl Graphics {
                 (texture, view)
             });
             self.frame
-                .draw_with_inputs(&mut encoder, view, &self.bindings, words);
+                .draw_with_inputs(&mut encoder, view, &self.bindings, words)?;
             for region in regions {
                 let mut src = scratch.as_image_copy();
                 let mut dst = self.texture.as_image_copy();
@@ -433,6 +459,23 @@ fn stage_prefix(
 }
 
 #[test]
+fn packet_prefix_survives_header_only_and_partial_uploads() {
+    let mut words = Vec::new();
+    // A packaged no-op still needs the rows that can become active later.
+    let asset = encode(&[0, 3, 1, 1, 65536, 0, 6, 2, 4, 131072, 0, 12345]);
+    for bytes in asset.chunks(16) {
+        retain_packet_block(&mut words, bytes, 11);
+    }
+    let mut dirty = BTreeMap::new();
+    stage_prefix(&mut words, 12, &mut dirty, "rows", &[1, 3, 5]).unwrap();
+    stage_prefix(&mut words, 12, &mut dirty, "rows", &[2]).unwrap();
+    assert_eq!(words, [2, 3, 5, 1, 65536, 0, 6, 2, 4, 131072, 0]);
+    assert_eq!(dirty["rows"], 3);
+    let recovery = encode(&words);
+    assert_eq!(recovery[12..], asset[12..44]);
+}
+
+#[test]
 fn stage_prefix_preserves_unwritten_words_and_pending_writes() {
     let mut words = vec![1];
     let mut dirty = BTreeMap::new();
@@ -466,13 +509,18 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new(window: Option<Arc<Window>>) -> Result<Self, String> {
-        let mut words = assets::buffers()?;
+        let mut words = assets::Words::new();
         let host = Graphics::new(window.as_ref(), &mut words)?;
         let frame = &manifest()["frame"];
         let mut draws = vec![];
         for f in std::iter::once(frame).chain(frame.get("fallback")) {
             for p in f["passes"].as_array().unwrap() {
                 let d = &p["draw"];
+                // The renderer validates the full packet against the actual
+                // index allocation for each view before recording its frame.
+                if d["index16"].is_string() {
+                    continue;
+                }
                 draws.push((
                     d["vertices"].as_u64().unwrap(),
                     d["instances"].as_u64().unwrap(),

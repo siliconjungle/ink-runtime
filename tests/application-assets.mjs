@@ -5,13 +5,14 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-async function fixture(t,names=['art']) {
+async function fixture(t,names=['art'],draw) {
   const dir=await mkdtemp(join(tmpdir(),'ink-render-buffers-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   await copyFile(new URL('../hosts/application/web/assets.mjs',import.meta.url),join(dir,'assets.mjs'));
   const bindings=names.map(source=>({resource:'ReadOnlyStorage',source}));
   const passes=[{bindings:[...bindings.slice(0,Math.max(1,names.length-1)),{resource:'FloatTexture',source:'scene'}]}];
   const frame={passes,fallback:{passes:[{bindings}]}};
+  if(draw)frame.fallback.passes[0].draw=draw;
   await writeFile(join(dir,'manifest.mjs'),'export default '+JSON.stringify({frame})+';');
   const {sourceWords,AssetStore,digest}=await import(pathToFileURL(join(dir,'assets.mjs')));
   const data=Uint8Array.of(0x12,0x34,0x56,0x78,0,0,0,0x80);
@@ -21,6 +22,19 @@ async function fixture(t,names=['art']) {
   t.after(()=>store.close());
   return {sourceWords,data,store,AssetStore,file,requests:()=>requests};
 }
+
+test('index streams and packets are loaded without consuming shader bindings',async t=>{
+  const {sourceWords,data}=await fixture(t,['art'],{index16:'mesh',packed_count:'ranges'});
+  const reads=[];
+  const words=await sourceWords({
+    async acquire(name,kind){assert.equal(kind,'buffer');reads.push(name);return data;},
+    release(){},
+  });
+  assert.deepEqual(reads,['art','mesh','ranges']);
+  assert.equal(words.ranges[0],0x78563412);
+  assert.equal(words.mesh[1],0x80000000);
+  assert.notEqual(words.ranges.buffer,words.mesh.buffer);
+});
 
 test('a cold private buffer uses its verified storage and leaves no evictable copy',async t=>{
   const {sourceWords,store,requests}=await fixture(t);

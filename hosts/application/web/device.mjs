@@ -1,6 +1,6 @@
 import manifest from './manifest.mjs';
 import {drain,seedBuffers,submissionWindow} from './queue.mjs';
-import {createRenderFrame} from './render.mjs';
+import * as render from './render.mjs';
 import {createGLFrame} from './gl.mjs';
 import {sourceWords} from './assets.mjs';
 
@@ -37,14 +37,18 @@ async function gpuFrame(canvas,words,adapter,notify) {
   device.addEventListener('uncapturederror',e=>{e.preventDefault();if(!closed)notify(e.error.message);});
   try {
     device.pushErrorScope('validation');
-    frame=await createRenderFrame(device,format,width,height);
+    frame=await render.createRenderFrame(device,format,width,height);
     const buffers=Object.create(null);
+    const indices=new Set();
+    for(const candidate of [manifest.frame,manifest.frame.fallback])if(candidate)
+      for(const pass of candidate.passes)if(pass.draw.index16!=null)indices.add(pass.draw.index16);
     for (const [name,data] of Object.entries(words)){
-      const usage=GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM|GPUBufferUsage.STORAGE;
+      const usage=GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM|GPUBufferUsage.STORAGE|
+        (indices.has(name)?GPUBufferUsage.INDEX:0);
       buffers[name]=own(device.createBuffer({size:data.byteLength,usage,label:name}));
     }
     await seedBuffers(device.queue,buffers,words,()=>closed);
-    const bindings=frame.bind(buffers);
+    const bindings=frame.bind(buffers,words);
     const copies=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC;
     const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|copies}));
     let composite;
@@ -222,6 +226,12 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
         wordsInFlight.clear();
         if(present) {
           for(const draw of requests){
+            if(draw.index16!=null){
+              // The standalone WebGPU renderer validates the selected packet
+              // immediately before encoding. WebGL shares the same bounds.
+              if(api==='webgl2')render.validateIndexed16(words[draw.packed_count],words[draw.index16].length);
+              continue;
+            }
             const count=draw.packed_count===null?draw.instances:words[draw.packed_count][0];
             if(draw.vertices*count>67108864)throw new Error('Application draw exceeds vertex budget');
           }
