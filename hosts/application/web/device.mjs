@@ -47,7 +47,7 @@ async function gpuFrame(canvas,words,adapter,notify) {
       buffers[name]=own(device.createBuffer({size:data.byteLength,usage,label:name}));
     }
     await seedBuffers(device.queue,buffers,words,()=>closed);
-    const bindings=frame.bind(buffers,words);
+    const bindings=frame.bind(buffers,words,true);
     const copies=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC;
     const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|copies}));
     let composite;
@@ -67,11 +67,15 @@ async function gpuFrame(canvas,words,adapter,notify) {
       }
     }
     return {close,device,flush,
-      upload(name,words) {device.queue.writeBuffer(buffers[name],0,words);pendingWrites=true;},
+      upload(name,words) {
+        device.queue.writeBuffer(buffers[name],0,words);
+        if(words.byteLength)bindings.invalidate?.(name);
+        pendingWrites=true;
+      },
       async draw(regions=null,last=true){
         if(pending.full)await pending.acquire();
         const encoder=device.createCommandEncoder();
-        frame.draw(encoder,view,bindings);
+        const commit=frame.draw(encoder,view,bindings);
         if(regions||!last){
           composite??=own(device.createTexture({size:extent,format,usage:copies}));
           if(!regions)encoder.copyTextureToTexture({texture:output},{texture:composite},extent);
@@ -83,6 +87,7 @@ async function gpuFrame(canvas,words,adapter,notify) {
         }
         if(last)encoder.copyTextureToTexture({texture:output},{texture:context.getCurrentTexture()},extent);
         device.queue.submit([encoder.finish()]);
+        commit?.();
         pending.submitted();
       },
       async pixels(){

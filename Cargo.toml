@@ -11,7 +11,7 @@ ink-abi = { git = "https://github.com/siliconjungle/ink-abi", rev = "9eadb74b39e
 ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "5e09a789ce46608cd640f79cd6250c1365dfe7a4" }
 ink-lowering-gpu = { git = "https://github.com/siliconjungle/ink-lowering-gpu", rev = "a3588978512dc6dc7246a48de008db602a229551" }
 ink-lowering-wasm = { git = "https://github.com/siliconjungle/ink-lowering-wasm", rev = "00dfb7740d6611bda442577aa54c4afc593cc4f5" }
-ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "fe742e005232641372f1531f21809e4e0eb1b8d1" }
+ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "7177eb523b6753cb860b5277d3f3fec55986631c" }
 serde_json = { version="1", features=["float_roundtrip"] }
 sha2 = "0.10"
 
