@@ -1,5 +1,5 @@
 import manifest from './manifest.mjs';
-import {drain,seedBuffers} from './queue.mjs';
+import {drain,seedBuffers,submissionWindow} from './queue.mjs';
 import {createRenderFrame} from './render.mjs';
 import {createGLFrame} from './gl.mjs';
 import {sourceWords} from './assets.mjs';
@@ -54,12 +54,19 @@ async function gpuFrame(canvas,words,adapter,notify) {
     context=canvas.getContext('webgpu');
     if(!context) throw new Error('WebGPU canvas context unavailable');
     context.configure({device,format,alphaMode:'opaque',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST});
-    let outstanding=0,pendingWrites=true;
-    async function flush() {if(outstanding||pendingWrites){await drain(device.queue,()=>closed);outstanding=0;pendingWrites=false;}}
+    const pending=submissionWindow(device.queue,()=>closed);
+    let pendingWrites=true;
+    async function flush() {
+      if(pending.busy||pendingWrites){
+        await drain(device.queue,()=>closed);
+        pending.reset();
+        pendingWrites=false;
+      }
+    }
     return {close,device,flush,
       upload(name,words) {device.queue.writeBuffer(buffers[name],0,words);pendingWrites=true;},
       async draw(regions=null,last=true){
-        if(outstanding>=2)await flush();
+        if(pending.full)await pending.acquire();
         const encoder=device.createCommandEncoder();
         frame.draw(encoder,view,bindings);
         if(regions||!last){
@@ -72,7 +79,8 @@ async function gpuFrame(canvas,words,adapter,notify) {
           if(last)encoder.copyTextureToTexture({texture:composite},{texture:output},extent);
         }
         if(last)encoder.copyTextureToTexture({texture:output},{texture:context.getCurrentTexture()},extent);
-        device.queue.submit([encoder.finish()]);++outstanding;
+        device.queue.submit([encoder.finish()]);
+        pending.submitted();
       },
       async pixels(){
         const pitch=Math.ceil(width*4/256)*256;
@@ -84,7 +92,7 @@ async function gpuFrame(canvas,words,adapter,notify) {
           await read.mapAsync(GPUMapMode.READ);
           const src=new Uint8Array(read.getMappedRange()),out=new Uint8Array(width*height*4);
           for(let y=0;y<height;y++)out.set(src.subarray(y*pitch,y*pitch+width*4),y*width*4);
-          read.unmap();outstanding=0;pendingWrites=false;
+          read.unmap();pending.reset();pendingWrites=false;
           if(format==='bgra8unorm')for(let i=0;i<out.length;i+=4){const r=out[i+2];out[i+2]=out[i];out[i]=r;}
           return out;
         }finally{read.destroy();}
@@ -97,7 +105,12 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   const allowed=manifest.web_graphics;
   if(!['auto','webgpu','webgl2'].includes(api) || (api!=='auto' && allowed!=='both' && api!==allowed))throw new Error('Graphics API not in application bundle');
   const words=await sourceWords(store);
-  const wordsInFlight=new Set();
+  // A command writes a prefix. Retain the longest dirty range when a
+  // shorter command follows, plus the entire CPU copy for device recovery.
+  const wordsInFlight=new Map();
+  function dirty(name,length){
+    if(length>(wordsInFlight.get(name)??0))wordsInFlight.set(name,length);
+  }
   const views=[];
   let viewWords=0;
   const requests=[];
@@ -183,7 +196,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
         viewWords+=values.length;
       }else{
         array.set(values);
-        wordsInFlight.add(name);
+        dirty(name,values.length);
       }
     },
     async flush(present=false) {
@@ -198,10 +211,14 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
         const layer=i===0?null:layers[i-1];
         if(layer)for(const [name,data] of layer.uploads){
           words[name].set(data);
-          wordsInFlight.add(name);
+          dirty(name,data.length);
         }
         if(!target||target!==active)continue;
-        for(const name of wordsInFlight)target.upload(name,words[name]);
+        for(const [name,length] of wordsInFlight){
+          const data=words[name];
+          // The packed WebGL texture path requires a complete allocation.
+          target.upload(name,api==='webgpu'&&length<data.length?data.subarray(0,length):data);
+        }
         wordsInFlight.clear();
         if(present) {
           for(const draw of requests){

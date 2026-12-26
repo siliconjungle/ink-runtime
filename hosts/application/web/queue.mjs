@@ -3,7 +3,9 @@
 // empty submission gives such queues a chance to report progress. It never
 // stands in for completion and never queues another frame or timer.
 export async function drain(queue,closed) {
-  const completion=queue.onSubmittedWorkDone();
+  return waitForCompletion(queue,closed,queue.onSubmittedWorkDone());
+}
+async function waitForCompletion(queue,closed,completion) {
   const timer=setTimeout(()=>{
     if(!closed()) {
       try{queue.submit([]);}
@@ -12,6 +14,41 @@ export async function drain(queue,closed) {
   },2);
   try{await completion;}
   finally{clearTimeout(timer);}
+}
+
+// Fence the command buffer when it is submitted. Waiting on a new queue
+// fence at the next draw would also stall on the newer frame and its writes.
+// At most two submissions remain in flight, even across split-screen layers.
+export function submissionWindow(queue,closed){
+  const entries=[];
+  return {
+    get busy(){return entries.length!==0;},
+    get full(){return entries.length===2;},
+    submitted(){
+      if(entries.length===2)throw new Error('GPU submission window exceeded');
+      const entry={ready:false,failed:false};
+      // Attach the rejection handler immediately. Loss can precede the
+      // next frame, or close the renderer without another acquire.
+      entry.done=Promise.resolve(queue.onSubmittedWorkDone()).then(
+        ()=>{entry.ready=true;},
+        error=>{entry.ready=true;entry.failed=true;entry.error=error;});
+      entries.push(entry);
+    },
+    async acquire(){
+      const first=entries[0];
+      if(!first)return;
+      if(!first.ready)await waitForCompletion(queue,closed,first.done);
+      if(first.failed)throw first.error;
+      if(closed())throw new Error('Closed renderer during submission');
+      if(first===entries[0])entries.shift();
+    },
+    // A completed full fence or readback covers all earlier submissions.
+    reset(){
+      const failed=entries.find(e=>e.failed);
+      if(failed)throw failed.error;
+      entries.length=0;
+    },
+  };
 }
 
 // The queue snapshots writeBuffer inputs. Keep at most 32 MiB of startup

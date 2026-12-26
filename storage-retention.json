@@ -2,6 +2,18 @@
   "schema": 1,
   "keep": [
     {
+      "path": "hosts/application/web/device.mjs",
+      "reason": "Retain CPU buffers across loss and upload only edited WebGPU ranges."
+    },
+    {
+      "path": "hosts/application/web/queue.mjs",
+      "reason": "Bounded WebGPU submission and startup transfer handling."
+    },
+    {
+      "path": "tests/application-queue.mjs",
+      "reason": "Queue completion ordering, backpressure, failure and upload regression tests."
+    },
+    {
       "path": ".gitignore",
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
     },

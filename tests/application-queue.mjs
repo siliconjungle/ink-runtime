@@ -1,6 +1,63 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {drain,seedBuffers} from '../hosts/application/web/queue.mjs';
+import {drain,seedBuffers,submissionWindow} from '../hosts/application/web/queue.mjs';
+
+test('backpressure retires only the oldest submitted draw',async t=>{
+  const events=[],pokes=[];
+  const queue={
+    submit(commands){pokes.push(commands);},
+    onSubmittedWorkDone(){return new Promise((ok,fail)=>events.push({ok,fail}));}
+  };
+  const timers=new Set();
+  t.mock.method(globalThis,'setTimeout',(fn,ms)=>{assert.equal(ms,2);timers.add(fn);return fn;});
+  t.mock.method(globalThis,'clearTimeout',fn=>timers.delete(fn));
+  const window=submissionWindow(queue,()=>false);
+  assert.equal(window.busy,false);
+  window.submitted();
+  assert.equal(window.full,false);
+  window.submitted();
+  assert.equal(window.full,true);
+  assert.throws(()=>window.submitted(),/window exceeded/);
+  assert.equal(timers.size,0);
+  let ready=false;
+  const first=window.acquire().then(()=>{ready=true;});
+  assert.equal(timers.size,1);
+  for(const tick of timers)tick();
+  await Promise.resolve();
+  assert.deepEqual(pokes,[[]]);
+  assert.equal(ready,false);
+  assert.equal(events.length,2);
+  events[0].ok();
+  await first;
+  assert.equal(window.full,false);
+  assert.equal(window.busy,true);
+  assert.equal(timers.size,0);
+  window.submitted();
+  assert.equal(window.full,true);
+  events[1].ok();
+  await Promise.resolve();
+  await window.acquire();
+  assert.equal(window.busy,true);
+  assert.equal(events.length,3);
+  assert.equal(timers.size,0);
+  events[2].ok();
+  await Promise.resolve();
+  window.reset();
+  assert.equal(window.busy,false);
+});
+
+test('the first rejected completion survives later submissions and explicit flush',async()=>{
+  let submitted=0;
+  const queue={onSubmittedWorkDone(){
+    return submitted++===0?Promise.reject(Error('lost fence')):Promise.resolve();
+  }};
+  const window=submissionWindow(queue,()=>false);
+  window.submitted();
+  window.submitted();
+  await Promise.resolve();
+  await assert.rejects(window.acquire(),/lost fence/);
+  assert.throws(()=>window.reset(),/lost fence/);
+});
 
 // Exercise timing deterministically. No timers or device handles escape a test.
 function fake(t) {

@@ -24,12 +24,12 @@ async function fixture(t) {
   }))await writeFile(join(root,file+'.mjs'),code);
   const {createDevice,checkedRegions}=await import(pathToFileURL(join(root,'device.mjs')));
   const screen=new Uint32Array(32);
-  const history=[];
+  const history=[],writes=[];
   let acquisitions=0;
   const device={
     lost:new Promise(()=>{}),destroy(){},addEventListener(){},pushErrorScope(){},popErrorScope(){},
     queue:{
-      writeBuffer(buffer,offset,words){buffer.set(words,offset/4);},
+      writeBuffer(buffer,offset,words){writes.push([...words]);buffer.set(words,offset/4);},
       submit(commands){for(const run of commands)run();},
       async onSubmittedWorkDone(){},
     },
@@ -63,9 +63,28 @@ async function fixture(t) {
   })};
   const renderer=await createDevice(canvas,{});
   t.after(()=>renderer.close());
-  return {renderer,screen,history,acquired:()=>acquisitions,checkedRegions,
+  return {renderer,screen,history,writes,acquired:()=>acquisitions,checkedRegions,
     upload:words=>renderer.upload({name:'color',words})};
 }
+
+test('the GPU receives only the dirty prefix while later draws retain the tail',async t=>{
+  const {renderer,history,upload,writes}=await fixture(t);
+  assert.deepEqual(writes,[[0,0,0,0]]);
+  upload([8,3,9]);
+  upload([2]);
+  upload([]);
+  await renderer.flush(true);
+  upload([4]);
+  renderer.subview([{x:0,y:0,width:1,height:1}]);
+  upload([7,5]);upload([6]);
+  renderer.subview([{x:1,y:0,width:1,height:1}]);
+  upload([8]);
+  await renderer.flush(true);
+  upload([]);
+  await renderer.flush(true);
+  assert.deepEqual(writes,[[0,0,0,0],[2,3,9],[4],[6,5],[8]]);
+  assert.deepEqual(history,[5,7,11,13,13]);
+});
 
 test('multiple regions share a draw, later layers win and the canvas is presented once',async t=>{
   const {renderer,screen,history,acquired,upload}=await fixture(t);
