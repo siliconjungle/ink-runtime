@@ -5,13 +5,13 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-async function fixture(t) {
+async function fixture(t,names=['art']) {
   const dir=await mkdtemp(join(tmpdir(),'ink-render-buffers-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   await copyFile(new URL('../hosts/application/web/assets.mjs',import.meta.url),join(dir,'assets.mjs'));
-  const bindings=[{resource:'ReadOnlyStorage',source:'art'},{resource:'FloatTexture',source:'scene'}];
-  const passes=[{bindings}];
-  const frame={passes,fallback:{passes}};
+  const bindings=names.map(source=>({resource:'ReadOnlyStorage',source}));
+  const passes=[{bindings:[...bindings.slice(0,Math.max(1,names.length-1)),{resource:'FloatTexture',source:'scene'}]}];
+  const frame={passes,fallback:{passes:[{bindings}]}};
   await writeFile(join(dir,'manifest.mjs'),'export default '+JSON.stringify({frame})+';');
   const {sourceWords,AssetStore,digest}=await import(pathToFileURL(join(dir,'assets.mjs')));
   const data=Uint8Array.of(0x12,0x34,0x56,0x78,0,0,0,0x80);
@@ -105,4 +105,61 @@ test('a retired renderer read cannot evict its replacement',async t=>{
   assert.equal(await store.acquire('art'),replacement);
   assert.equal(store.retainedBytes,data.length);
   assert.equal(requests,2);
+});
+
+// The final name is used only by the fallback. Large sizes are declarations
+// only. Those requests are rejected or aborted before returning a response.
+async function pendingBanks(t,sizes) {
+  const names=sizes.map((_,i)=>'bank'+i);
+  const {sourceWords,data,file,AssetStore}=await fixture(t,names);
+  const files=names.map((name,i)=>({...file,name,size:sizes[i]}));
+  const started=[],notify=[];
+  const arrivals=names.map((_,i)=>new Promise(resolve=>{notify[i]=resolve;}));
+  const store=new AssetStore({files,load:(_, {signal})=>new Promise((resolve,reject)=>{
+    signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+    notify[started.length]();
+    started.push({finish:()=>resolve(new Response(data)),reject,signal});
+  })});
+  t.after(()=>store.close());
+  return {store,names,started,arrivals,result:sourceWords(store)};
+}
+
+test('six verified reads refill independently and preserve binding order and private storage',async t=>{
+  const {store,names,started,arrivals,result}=await pendingBanks(t,Array(8).fill(8));
+  assert.equal(started.length,6);
+  // Leave the first bank pending while two later completions open slots.
+  started[5].finish();
+  await arrivals[6];
+  assert.equal(started.length,7);
+  started[6].finish();
+  await arrivals[7];
+  for(let i=0;i<5;i++)started[i].finish();
+  started[7].finish();
+  const words=await result;
+  assert.deepEqual(Object.keys(words),names);
+  assert.equal(store.retainedBytes,0);
+  words.bank0[0]=0;
+  assert.equal(words.bank7[0],0x78563412);
+});
+
+test('32 MiB inclusive admission, first failure stops queued work and close aborts peers',async t=>{
+  const mib=1024*1024;
+  const {store,started,result}=await pendingBanks(t,[12*mib,20*mib,8]);
+  assert.equal(started.length,2);
+  started[1].reject(new Error('offline'));
+  await assert.rejects(result,/offline/);
+  store.close();
+  assert.ok(started[0].signal.aborted);
+  assert.equal(started.length,2);
+});
+
+test('an oversized bank waits for earlier reads and runs alone',async t=>{
+  const {store,started,arrivals,result}=await pendingBanks(t,[8,32*1024*1024+4,8]);
+  assert.equal(started.length,1);
+  started[0].finish();
+  await arrivals[1];
+  assert.equal(started.length,2);
+  store.close();
+  await assert.rejects(result,{name:'AbortError'});
+  assert.equal(started.length,2);
 });

@@ -127,6 +127,38 @@ export class AssetStore {
   close(){this.#closed=true;this.#abort.abort();this.#inflight.clear();this.#cache.clear();this.#used=0;}
 }
 
+// Bound the response bytes being fetched and verified, independently of the
+// resident render buffers. Keep binding order so a large bank cannot starve.
+function loadRenderWords(store,used,words) {
+  const queue=Array.from(used,name=>{
+    words[name]=null; // Preserve property order across out-of-order completions.
+    return {name,size:store.info(name,'buffer').size};
+  });
+  return new Promise((resolve,reject)=>{
+    let next=0,active=0,bytes=0,failed=false;
+    function fill(){
+      if(failed)return;
+      while(active<6 && next<queue.length){
+        const {name,size}=queue[next];
+        // A single oversized bank may run only when the queue has drained.
+        if(active && bytes+size>32*1024*1024)break;
+        next++;active++;bytes+=size;
+        store[renderWords](name).then(value=>{
+          words[name]=value;
+          active--;bytes-=size;
+          fill();
+        },error=>{
+          // The application owns the store and aborts remaining reads on close.
+          failed=true;
+          reject(error);
+        });
+      }
+      if(!active)resolve(words);
+    }
+    fill();
+  });
+}
+
 export async function sourceWords(store) {
   const words=Object.create(null);
   const used=new Set();
@@ -134,15 +166,12 @@ export async function sourceWords(store) {
     for(const pass of frame.passes) for(const item of pass.bindings){
       if(item.resource!=='FloatTexture' && item.resource!=='UintTexture')used.add(item.source);
     }
+  if(Object.getPrototypeOf(store)===AssetStore.prototype && store.acquire===AssetStore.prototype.acquire &&
+     store.release===AssetStore.prototype.release)return loadRenderWords(store,used,words);
+  // Injected asset providers retain ownership of their views and may reuse them.
   for(const name of used) {
-    if(Object.getPrototypeOf(store)===AssetStore.prototype && store.acquire===AssetStore.prototype.acquire &&
-       store.release===AssetStore.prototype.release) {
-      words[name]=await store[renderWords](name);
-    } else {
-      // Injected asset providers retain ownership of their views.
-      words[name]=decodeWords(await store.acquire(name,'buffer'));
-      store.release(name);
-    }
+    words[name]=decodeWords(await store.acquire(name,'buffer'));
+    store.release(name);
   }
   return words;
 }

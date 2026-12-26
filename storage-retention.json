@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "hosts/application/web/assets.mjs",
+      "reason": "Bounded verified asset reads for render hosts."
+    },
+    {
+      "path": "tests/application-assets.mjs",
+      "reason": "Asset ordering, verification, memory limits and transfer ownership regressions."
+    },
+    {
       "path": "hosts/application/web/device.mjs",
       "reason": "Retain CPU buffers across loss and upload only edited WebGPU ranges."
     },
