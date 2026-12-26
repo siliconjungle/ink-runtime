@@ -42,8 +42,16 @@
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
     },
     {
+      "path": "tests/application-storage.mjs",
+      "reason": "Exercise the application storage boundary, JS step limit and recovery from corrupt generations."
+    },
+    {
       "path": "tests/application-subview.mjs",
       "reason": "Reproduce application subview composition, upload and region checks."
+    },
+    {
+      "path": "hosts/application/wasm-json.rs.in",
+      "reason": "Checked application-step transport for JSON Wasm builds."
     },
     {
       "path": "src/toolchain/generated.rs",

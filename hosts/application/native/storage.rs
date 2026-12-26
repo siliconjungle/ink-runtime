@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 const MAGIC: &[u8] = b"INKDATA1";
-const MAX: usize = 262144;
+pub(crate) const MAX: usize = 2 * 1024 * 1024;
 pub struct Storage {
     dir: PathBuf,
 }
@@ -160,7 +160,10 @@ mod tests {
         assert_eq!(db.load("key").unwrap(), (b"one".to_vec(), true));
         db.store("key", b"three").unwrap();
         assert_eq!(db.load("key").unwrap(), (b"three".to_vec(), false));
+        let full = vec![0xa5; MAX];
+        db.store("key", &full).unwrap();
         assert!(db.store("key", &vec![1; MAX + 1]).is_err());
+        assert_eq!(db.load("key").unwrap(), (full, false));
         assert!(db.load("missing").is_err());
         fs::remove_dir_all(db.dir).unwrap();
     }

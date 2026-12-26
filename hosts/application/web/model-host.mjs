@@ -63,18 +63,27 @@ async function open(snapshot,read) {
     const {createState}=await import('./model.mjs');
     const state=createState();
     if(snapshot) await state.restore(snapshot);
-    return {invoke:input=>state.invoke(manifest.step,[input]),outbox:()=>state.outbox,
+    // Each byte of a Load completion is one u32 node. Allow one full
+    // storage record plus the bounded event packet and its sum tags.
+    // Keep the generic state API and the depth limit unchanged.
+    const invoke=state.bind(manifest.step,{inputLimits:{nodes:2*1024*1024+4096*32}});
+    return {invoke,outbox:()=>state.outbox,
       ack:e=>state.acknowledgeThrough(e.commit,e.position),checkpoint:()=>state.checkpoint(),
       version:()=>state.version,dispose(){}};
   }
   const {StatefulModule,parseExactJSON,stringifyExactJSON}=await import('./state-wasm.mjs');
   const module=await StatefulModule.instantiate(await read(new URL('./model.wasm', import.meta.url)));
   const state=snapshot?module.restore(snapshot):module.create();
-  function words(input){
-    const id=module.input(module.encoder.encode(stringifyExactJSON(input)));
+  const words=manifest.web_transfer==='words';
+  const entry=words?'ink_application_words_v1':'ink_application_json_v1';
+  function invoke(input){
+    const packet=module.encoder.encode(stringifyExactJSON(input));
+    if(packet.length>9*1024*1024)throw new RangeError('Application request exceeds 9 MiB');
+    const id=module.input(packet);
     let bytes;
-    try {bytes=module.take(module.call('ink_application_words_v1',state.handle,id)>>>0);}
+    try {bytes=module.take(module.call(entry,state.handle,id)>>>0);}
     finally {module.release(id);}
+    if(!words)return parseExactJSON(module.decoder.decode(bytes));
     const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
     let cursor=4+view.getUint32(0,true);
     if(cursor>bytes.length)throw new Error('Truncated word upload header');
@@ -91,7 +100,6 @@ async function open(snapshot,read) {
     if(cursor!==bytes.length)throw new Error('Trailing application words');
     return reply;
   }
-  const invoke=manifest.web_transfer==='words'?words:input=>state.invoke(manifest.step,[input]);
   return {invoke,outbox:()=>state.events(),
     ack:e=>state.acknowledge(e.commit,e.position),checkpoint:()=>state.snapshot(),
     version:()=>state.version(),dispose:()=>state.dispose()};

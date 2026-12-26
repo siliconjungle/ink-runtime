@@ -307,12 +307,22 @@ model.invoke_l_{step}(input)
 /// The optional typed upload transport uses the existing Wasm registry and the
 /// state action's compiler-supplied Rust entry. It grants no dynamic code access.
 pub fn word_uploads(project: &Path, step: &str) -> LangResult<()> {
+    web_step(project, step, true)
+}
+
+/// Emit a single bounded application entry point for the chosen response
+/// transport. The serialized request can contain a full local storage load.
+pub fn web_step(project: &Path, step: &str, words: bool) -> LangResult<()> {
     use std::io::Write;
     if step.is_empty() || !step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("invalid application step".into());
     }
-    let adapter =
-        include_str!("../hosts/application/wasm-words.rs.in").replace("INK_APPLICATION_STEP", step);
+    let template = if words {
+        include_str!("../hosts/application/wasm-words.rs.in")
+    } else {
+        include_str!("../hosts/application/wasm-json.rs.in")
+    };
+    let adapter = template.replace("INK_APPLICATION_STEP", step);
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(project.join("src/lib.rs"))

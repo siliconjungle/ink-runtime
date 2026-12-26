@@ -1,0 +1,19 @@
+// Restrict the larger packet limit to the checked application step. The
+// ordinary arbitrary-action ABI retains its independent 4 MiB request limit.
+#[no_mangle]
+pub extern "C" fn ink_application_json_v1(state:u32,input:u32)->u32{
+    state_wasm::invoke_bytes(state,input,|model,bytes|{
+        if bytes.len()>9*1024*1024{return Err("application request exceeds 9 MiB".into())}
+        let value:Json=serde_json::from_slice(bytes).map_err(|e|e.to_string())?;
+        model.begin_transaction()?;
+        let result=(||->Result<Vec<u8>,String>{
+            let reply=model.invoke_json("INK_APPLICATION_STEP",&Json::Array(vec![value]))?;
+            if reply["committed"]!=Json::Bool(true){return Err("uncommitted application step".into())}
+            let out=serde_json::to_vec(&reply).map_err(|e|e.to_string())?;
+            if out.len()>64*1024*1024{return Err("application reply exceeds 64 MiB".into())}
+            Ok(out)
+        })();
+        if result.is_ok(){model.commit_transaction()}else{model.rollback_transaction()}
+        result
+    })
+}

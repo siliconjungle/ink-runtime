@@ -3,7 +3,8 @@
 #[no_mangle]
 pub extern "C" fn ink_application_words_v1(state:u32,input:u32)->u32{
     state_wasm::invoke_bytes(state,input,|model,bytes|{
-        if bytes.len()>4*1024*1024{return Err("application request exceeds 4 MiB".into())}
+        // A full Load completion encodes up to four JSON bytes per stored byte.
+        if bytes.len()>9*1024*1024{return Err("application request exceeds 9 MiB".into())}
         let value:Json=serde_json::from_slice(bytes).map_err(|e|e.to_string())?;
         let input=Wire::from_json(&value)?;
         model.begin_transaction()?;

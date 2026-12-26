@@ -114,8 +114,8 @@ impl Desktop {
         let key = text(&v["key"])?;
         if kind == "Store" {
             let values = v["bytes"].as_array().ok_or("expected bytes")?;
-            if values.len() > 262144 {
-                return Err("expected at most 262144 bytes".into());
+            if values.len() > crate::storage::MAX {
+                return Err(format!("expected at most {} bytes", crate::storage::MAX));
             }
             let bytes = values
                 .iter()

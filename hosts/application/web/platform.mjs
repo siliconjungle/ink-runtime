@@ -4,11 +4,13 @@ import manifest from './manifest.mjs';
 import {digest} from './assets.mjs';
 
 const keyPattern=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/;
+// Per stored record, independent of texture and asset streaming chunk sizes.
+const storageBytes=2*1024*1024;
 export function checkKey(key) {
   if(!keyPattern.test(key)||key.includes('..')) throw new Error('Invalid storage key');
 }
 function asBytes(values) {
-  if(values.length>262144 || !values.every(n=>Number.isInteger(n)&&n>=0&&n<=255))throw new Error('Expected up to 262144 bytes');
+  if(values.length>storageBytes || !values.every(n=>Number.isInteger(n)&&n>=0&&n<=255))throw new Error('Expected up to '+storageBytes+' bytes');
   return new Uint8Array(values);
 }
 function read(db,key) {
@@ -36,7 +38,7 @@ function replace(db,key,old,next) {
   });
 }
 async function valid(record) {
-  return record?.bytes instanceof Uint8Array && record.bytes.length<=262144 && record.hash===await digest(record.bytes);
+  return record?.bytes instanceof Uint8Array && record.bytes.length<=storageBytes && record.hash===await digest(record.bytes);
 }
 export class BrowserStorage {
   #open; #closed=false;
