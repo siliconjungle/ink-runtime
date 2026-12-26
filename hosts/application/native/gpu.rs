@@ -156,13 +156,12 @@ impl Graphics {
         }))
         .map_err(|e| format!("graphics adapter: {e}"))?;
         let mut descriptor = wgpu::DeviceDescriptor::default();
-        let storage = &mut descriptor
-            .required_limits
-            .max_storage_buffers_per_shader_stage;
-        *storage = (*storage).max(
-            RenderFrame::storage_slots()?
-                .min(adapter.limits().max_storage_buffers_per_shader_stage),
-        );
+        let [width, height] = dimensions();
+        RenderFrame::configure_storage(
+            [width, height],
+            &mut descriptor.required_limits,
+            &adapter.limits(),
+        )?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| e.to_string())?;
         let lost = Arc::new(AtomicBool::new(false));
@@ -175,7 +174,6 @@ impl Graphics {
         }));
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let [width, height] = dimensions();
         let frame = RenderFrame::new(&device, TextureFormat::Rgba8Unorm, [width, height], &[])?;
         let mut buffers = BTreeMap::new();
         let mut scratch = vec![0; assets::UPLOAD_BYTES];

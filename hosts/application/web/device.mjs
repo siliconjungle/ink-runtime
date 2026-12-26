@@ -21,7 +21,8 @@ export function checkedRegions(regions) {
 
 async function gpuFrame(canvas,words,adapter,notify) {
   const format=navigator.gpu.getPreferredCanvasFormat();
-  const device=await adapter.requestDevice();
+  const request=render.renderDeviceOptions?.(adapter.limits,width,height)??{};
+  const device=await adapter.requestDevice(request);
   const allocations=[];
   let frame,context,closed=false;
   function close(){
