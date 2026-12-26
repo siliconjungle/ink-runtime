@@ -125,7 +125,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-js"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=fc1c045c783bc55ab6f51c96e62f6de39d48e652#fc1c045c783bc55ab6f51c96e62f6de39d48e652"
+source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=f2449beb1b8b0928ca9a91bbe04235c0e03cdd5d#f2449beb1b8b0928ca9a91bbe04235c0e03cdd5d"
 dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=fe1d769fa8093dfac563b258329c49ee511d7156)",
  "ink-core",
@@ -188,7 +188,7 @@ dependencies = [
  "ink-abi 0.1.0 (git+https://github.com/siliconjungle/ink-abi?rev=9eadb74b39ecb20a234a2ad5909748c85d92dffe)",
  "ink-core",
  "ink-lowering-gpu",
- "ink-lowering-js 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-js?rev=fc1c045c783bc55ab6f51c96e62f6de39d48e652)",
+ "ink-lowering-js 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-js?rev=f2449beb1b8b0928ca9a91bbe04235c0e03cdd5d)",
  "ink-lowering-rust 0.1.0 (git+https://github.com/siliconjungle/ink-lowering-rust?rev=cde1405bf683d3645c6b451d8d7dd36fe47a96d4)",
  "ink-lowering-wasm",
  "ink-native-support 0.1.0 (git+https://github.com/siliconjungle/ink-native-support?rev=a23d2bfc6d0c095b2d9a8baea37d14ef295876dd)",
