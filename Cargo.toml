@@ -5,13 +5,13 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 [dependencies]
-ink-lowering-rust = { git = "https://github.com/siliconjungle/ink-lowering-rust", rev = "861824d9025df341cb1e6fe185785eed99e0b6dc" }
+ink-lowering-rust = { git = "https://github.com/siliconjungle/ink-lowering-rust", rev = "47d383872001b0b930218bc10e5407f7896816d5" }
 ink-native-support = { git = "https://github.com/siliconjungle/ink-native-support", rev = "a23d2bfc6d0c095b2d9a8baea37d14ef295876dd" }
 ink-abi = { git = "https://github.com/siliconjungle/ink-abi", rev = "26aacc8504390d438d5fedfe5c8df80c4c3d6818" }
-ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "eb1aaf379e9aa9bce1cb03d319473e94818cb92c" }
-ink-lowering-gpu = { git = "https://github.com/siliconjungle/ink-lowering-gpu", rev = "5add6d3512310ed803f5ad09bf0a793d62ed2902" }
-ink-lowering-wasm = { git = "https://github.com/siliconjungle/ink-lowering-wasm", rev = "955c650c05c7b5c1a5e8ded1e4a3608882028f79" }
-ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "cc0b7fdb01561f7242557ebb42df6d494ebac8db" }
+ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "58042e775ae3421716726b363b3271c843304567" }
+ink-lowering-gpu = { git = "https://github.com/siliconjungle/ink-lowering-gpu", rev = "95fe66a1b715387e0f877f6f7be8b6bcb2e99886" }
+ink-lowering-wasm = { git = "https://github.com/siliconjungle/ink-lowering-wasm", rev = "d363f3558f9f4b326ceeb44fd35d0f931bb367ce" }
+ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "846d1f2078faa132ad64b72cf75aeffd917b7f10" }
 serde_json = { version="1", features=["float_roundtrip"] }
 sha2 = "0.10"
 
