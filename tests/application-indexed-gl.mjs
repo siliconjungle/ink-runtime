@@ -110,3 +110,18 @@ test('index uploads cross the expansion window and refresh a shared word texture
   assert.deepEqual(gl.calls,[[1,1,5,6,7],[3,1,8,9,10],[1,1,5,10,65535],[3,1,8,9,10]]);
   assert.equal(gl.textures[0][65537],0xffff000a);
 });
+
+test('resize keeps indexed GL buffers and programs and retargets the final blit',async t=>{
+  const {frame,gl}=await fixture(t,[pass],{faces:Uint32Array.of(0x00010000,2),
+    jobs:Uint32Array.of(1,3,1,0,0,0)});
+  const blits=[];
+  gl.blitFramebuffer=(...args)=>blits.push(args.slice(0,8));
+  const count=gl.sources.length;
+  frame.resize({width:7,height:3});
+  await frame.draw();
+  assert.throws(()=>frame.resize({width:4097,height:1}),/target limit/);
+  await frame.draw();
+  assert.deepEqual(blits,Array(2).fill([0,0,7,3,0,3,7,0]));
+  assert.equal(gl.sources.length,count);
+  assert.deepEqual(gl.calls,Array(2).fill([0,1,0,1,2]));
+});

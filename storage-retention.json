@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "tests/application-files.mjs",
+      "reason": "Reproduce the browser focus and user-approved file transfer contract checks."
+    },
+    {
+      "path": "tests/application-focus.mjs",
+      "reason": "Reproduce the browser focus and user-approved file transfer contract checks."
+    },
+    {
       "path": "hosts/application/web/index.html",
       "reason": "Accessible loading and error display for the generated browser player."
     },

@@ -7,13 +7,13 @@ import {pathToFileURL} from 'node:url';
 
 // Record WebGPU copies in order, including acquire and submit boundaries.
 // Use the real application device and queue with a tiny solid-color frame.
-async function fixture(t,source=new Uint32Array(4)) {
+async function fixture(t,source=new Uint32Array(4),options={}) {
   const root=await mkdtemp(join(tmpdir(),'ink-subview-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
-  for(const file of ['device.mjs','queue.mjs','gl.mjs'])
+  for(const file of ['device.mjs','queue.mjs','gl.mjs','model-host.mjs'])
     await copyFile(new URL('../hosts/application/web/'+file,import.meta.url),join(root,file));
   for(const [file,code] of Object.entries({
-    manifest:'export default {render_size:{width:8,height:4},web_graphics:"webgpu",frame:{passes:[]}};',
+    manifest:'export default {web_cpu:"javascript",render_size:{width:8,height:4},web_graphics:"webgpu",frame:{passes:[]}};',
     assets:'export async function sourceWords({source}){return {color:source}}',
     // Any eager evaluation on this WebGPU path would parse all GLSL too.
     stages:'throw new Error("WebGPU imported WebGL stages"); export default {}',
@@ -26,10 +26,11 @@ async function fixture(t,source=new Uint32Array(4)) {
   const {createDevice,checkedRegions}=await import(pathToFileURL(join(root,'device.mjs')));
   const screen=new Uint32Array(32);
   const history=[],writes=[],invalidations=[];
-  let acquisitions=0,lose;
+  let acquisitions=0,lose,destroyed=0;
   const device={
+    limits:{maxTextureDimension2D:16},
     get lost(){return new Promise(resolve=>{lose=resolve;});},
-    destroy(){},addEventListener(){},pushErrorScope(){},popErrorScope(){},
+    destroy(){destroyed++;},addEventListener(){},pushErrorScope(){},popErrorScope(){},
     queue:{
       writeBuffer(buffer,offset,words){writes.push([...words]);buffer.set(words,offset/4);},
       submit(commands){for(const run of commands)run();},
@@ -45,7 +46,7 @@ async function fixture(t,source=new Uint32Array(4)) {
         copyTextureToTexture(src,dst,{width,height}){
           ops.push(()=>{
             for(let i=0;i<height;i++){
-              const offset=({origin})=>((origin?.y??0)+i)*8+(origin?.x??0);
+              const offset=({origin})=>((origin?.y??0)+i)*canvas.width+(origin?.x??0);
               dst.texture.set(src.texture.subarray(offset(src),offset(src)+width),offset(dst));
             }
           });
@@ -63,9 +64,9 @@ async function fixture(t,source=new Uint32Array(4)) {
   const canvas={getContext:()=>({
     configure(){},unconfigure(){},getCurrentTexture(){acquisitions++;return screen;},
   })};
-  const renderer=await createDevice(canvas,{source});
+  const renderer=await createDevice(canvas,{source},options);
   t.after(()=>renderer.close());
-  return {renderer,screen,history,writes,invalidations,acquired:()=>acquisitions,checkedRegions,
+  return {root,renderer,canvas,screen,history,writes,invalidations,destroyed:()=>destroyed,acquired:()=>acquisitions,checkedRegions,
     lose:()=>lose({reason:'device loss'}),
     upload:words=>renderer.upload({name:'color',words})};
 }
@@ -226,4 +227,122 @@ test('invalid regions and excess layers fail without consuming a valid layer',as
   await renderer.flush(true);
   assert.ok(screen.every(p=>p===7));
   assert.deepEqual(history,[7]);
+});
+
+test('lost device unblocks an outstanding fence and restores split frame prefixes once',async t=>{
+  const changes=[];
+  const {root,renderer,upload,screen,acquired,lose,destroyed}=await fixture(t,undefined,{
+    presentationTimeoutMs:1000,onDevice:up=>changes.push(up),
+  });
+  const queue=renderer.hardware.queue;
+  // This fence never settles. The loss callback must release it, not the deadline.
+  let called=0;
+  queue.onSubmittedWorkDone=()=>{
+    if(++called===3){queueMicrotask(lose);return new Promise(()=>{});}
+    return Promise.resolve();
+  };
+  upload([4,5]);
+  renderer.subview([{x:4,y:0,width:4,height:4}]);
+  upload([11]);
+  // Exercise the real effect dispatcher. A single commit has one Store
+  // effect followed by Present. No storage read or second step is allowed.
+  await writeFile(join(root,'platform.mjs'),'export const storageBytes=4096;');
+  await writeFile(join(root,'model.mjs'),`
+    export function createState(){
+      let payload={Ok:{item0:{key:'slot',bytes:[4,5],token:17}}};
+      for(let i=0;i<7;i++)payload={Err:payload};
+      return {version:0,outbox:[],bind(){return ()=>({
+        committed:true,version:++this.version,events:[],result:{present:true,commands:[{payload}]}
+      });}};
+    }`);
+  const {createModel}=await import(pathToFileURL(join(root,'model-host.mjs')));
+  const actions=[],faults=[];
+  const model=await createModel({execute:c=>actions.push(c),present:()=>renderer.flush(true),
+    onFault:(kind,message)=>faults.push([kind,message])});
+  t.after(()=>model.close());
+  await model.step({sequence:0,dt:0,events:[]});
+  assert.deepEqual(faults,[]);
+  assert.equal(model.version,'1');
+  assert.deepEqual(actions,[{type:'Store',value:{key:'slot',bytes:[4,5],token:17}}]);
+  assert.deepEqual(changes,[false,true]);
+  assert.equal(destroyed(),1);
+  assert.equal(acquired(),2);
+  assert.deepEqual([...screen.slice(0,8)],[9,9,9,9,16,16,16,16]);
+  renderer.close();
+  assert.equal(destroyed(),2);
+});
+
+test('first presentation times out once, then fails visibly without a retry loop',async t=>{
+  const changes=[];
+  const {renderer,destroyed,acquired}=await fixture(t,undefined,{
+    presentationTimeoutMs:25,onDevice:up=>changes.push(up),
+  });
+  renderer.hardware.queue.onSubmittedWorkDone=()=>new Promise(()=>{});
+  await assert.rejects(renderer.flush(true),/GPU submission timed out/);
+  assert.deepEqual(changes,[false,true,false]);
+  assert.equal(renderer.available,false);
+  assert.equal(acquired(),2);
+  assert.equal(destroyed(),2);
+});
+
+test('validation errors cannot authorize a device retry',async t=>{
+  const {renderer,destroyed,acquired}=await fixture(t,undefined,{presentationTimeoutMs:1000});
+  renderer.hardware.createCommandEncoder=()=>{throw Error('invalid draw');};
+  await assert.rejects(renderer.flush(true),/invalid draw/);
+  assert.equal(acquired(),0);
+  assert.equal(destroyed(),0);
+});
+
+test('loss during the replacement cannot start a third device',async t=>{
+  const changes=[];
+  const {renderer,destroyed,lose}=await fixture(t,undefined,{
+    presentationTimeoutMs:1000,onDevice:up=>changes.push(up),
+  });
+  let fences=0;
+  renderer.hardware.queue.onSubmittedWorkDone=()=>{
+    if(++fences%2===0){queueMicrotask(lose);return new Promise(()=>{});}
+    return Promise.resolve();
+  };
+  await assert.rejects(renderer.flush(true),/device loss/);
+  assert.deepEqual(changes,[false,true,false]);
+  assert.equal(renderer.available,false);
+  assert.equal(destroyed(),2);
+});
+
+test('default host skips a lost fence and uses the restored device on the next frame',async t=>{
+  const {renderer,lose,screen,upload}=await fixture(t);
+  const queue=renderer.hardware.queue;
+  queue.onSubmittedWorkDone=()=>new Promise(()=>{});
+  upload([8,9]);
+  const pending=renderer.flush(false);
+  queue.onSubmittedWorkDone=async()=>{};
+  lose();
+  assert.equal(await pending,false);
+  await renderer.recover();
+  assert.equal(await renderer.flush(true),true);
+  assert.equal(screen[0],17);
+});
+
+test('accepted physical sizes apply on presentation and split odd widths without seams',async t=>{
+  const {renderer,canvas,screen,upload,writes,lose}=await fixture(t);
+  for(const width of [0,-1,1.5,17,16385,'7',null,2n**60n])
+    assert.throws(()=>renderer.requestResolution({width,height:3}),RangeError);
+  renderer.requestResolution({width:7n,height:3n});
+  upload([4,2]);
+  await renderer.flush(false);
+  assert.equal(canvas.width,8);
+  renderer.subview([{x:4,y:0,width:4,height:4}]);
+  upload([8]);
+  await renderer.flush(true);
+  assert.deepEqual([canvas.width,canvas.height],[7,3]);
+  assert.deepEqual([...screen.slice(0,21)],Array(3).fill([6,6,6,6,10,10,10]).flat());
+  assert.equal(writes.length,3);
+  lose();
+  await Promise.resolve();
+  await renderer.recover();
+  await renderer.flush(true);
+  assert.deepEqual([...screen.slice(0,21)],Array(21).fill(10));
+  renderer.requestResolution({width:8,height:4});
+  await renderer.flush(true);
+  assert.deepEqual([...screen],Array(32).fill(10));
 });

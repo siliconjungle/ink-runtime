@@ -47,6 +47,7 @@ fn replay(file: &Path, out: &Path, graphics: bool, recover: bool) -> Result<(), 
     for (i, input) in inputs.iter().enumerate() {
         let frame = state.step(input, |_| Ok(()))?;
         if let Some(r) = &mut renderer {
+            r.requests(&frame.events, frame.present)?;
             for effect in &frame.commands {
                 r.render_command(effect)?;
             }
@@ -116,6 +117,7 @@ fn benchmark(file: &Path, count: usize, graphics: bool) -> Result<(), String> {
             return Err("benchmark trace must not quit".into());
         }
         if let Some(r) = &mut renderer {
+            r.requests(&frame.events, frame.present)?;
             for cmd in &frame.commands {
                 r.render_command(cmd)?;
             }

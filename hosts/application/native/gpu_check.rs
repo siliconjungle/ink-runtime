@@ -42,6 +42,7 @@ pub fn run(backend: &str, file: &Path, hardware: bool) -> Result<(), String> {
     for input in &inputs {
         let frame = model.step(input, |_| Ok(()))?;
         seen += 1;
+        r.requests(&frame.events, frame.present)?;
         for c in &frame.commands {
             r.render_command(c)?;
         }

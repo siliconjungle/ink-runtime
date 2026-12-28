@@ -146,7 +146,7 @@ impl Command {
 pub struct Frame {
     pub commands: Vec<Command>,
     pub present: bool,
-    events: Vec<Value>,
+    pub(crate) events: Vec<Value>,
     version: u64,
 }
 impl Frame {

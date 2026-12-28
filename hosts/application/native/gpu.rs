@@ -23,6 +23,66 @@ fn dimensions() -> [u32; 2] {
     ]
 }
 
+// Only a lost device, lost surface or timed-out fence warrants a second
+// submission. Invalid commands, package errors and allocation failures stay fatal.
+#[derive(Debug)]
+pub(crate) enum DrawError {
+    Interrupted(String),
+    Fatal(String),
+}
+impl From<String> for DrawError {
+    fn from(error: String) -> Self {
+        Self::Fatal(error)
+    }
+}
+impl From<DrawError> for String {
+    fn from(error: DrawError) -> Self {
+        match error {
+            DrawError::Interrupted(message) | DrawError::Fatal(message) => message,
+        }
+    }
+}
+
+fn drawable(
+    mut next: impl FnMut(bool) -> wgpu::CurrentSurfaceTexture,
+) -> Result<Option<wgpu::SurfaceTexture>, DrawError> {
+    use wgpu::CurrentSurfaceTexture::*;
+    let mut image = next(false);
+    // One local retry keeps a transient resize or timeout from swallowing
+    // a single-shot Present. A hidden window should never force a rebuild.
+    image = match image {
+        Outdated => next(true),
+        Timeout => next(false),
+        other => other,
+    };
+    match image {
+        Success(t) | Suboptimal(t) => Ok(Some(t)),
+        Occluded => Ok(None),
+        Outdated | Timeout | Lost => Err(DrawError::Interrupted("application surface unavailable".into())),
+        Validation => Err(DrawError::Fatal("application surface validation failed".into())),
+    }
+}
+
+// Requests use the same envelope as application configuration. The
+// selected render graph also checks scaled targets against device limits.
+fn resolution(value: &Value) -> Result<Option<[u32; 2]>, String> {
+    if value["protocol"] != "ink.resolution.v1" {
+        return Ok(None);
+    }
+    let read = |key: &str| {
+        value[key]
+            .as_u64()
+            .filter(|n| (1..=16384).contains(n))
+            .map(|n| n as u32)
+            .ok_or("invalid render dimension")
+    };
+    let size = [read("width")?, read("height")?];
+    if size[0] * size[1] > 33_554_432 {
+        return Err("render resolution exceeds budget".into());
+    }
+    Ok(Some(size))
+}
+
 struct Display {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -40,20 +100,16 @@ impl Display {
         self.config.height = height.min(limit);
         self.surface.configure(device, &self.config);
     }
-    fn acquire(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>, String> {
-        use wgpu::CurrentSurfaceTexture::*;
+    fn acquire(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>, DrawError> {
         if !self.visible {
             return Ok(None);
         }
-        match self.surface.get_current_texture() {
-            Success(t) | Suboptimal(t) => Ok(Some(t)),
-            Timeout | Occluded => Ok(None),
-            Outdated => {
+        drawable(|reconfigure| {
+            if reconfigure {
                 self.surface.configure(device, &self.config);
-                Ok(None)
             }
-            Lost | Validation => Err("application surface lost".into()),
-        }
+            self.surface.get_current_texture()
+        })
     }
 }
 #[cfg(feature = "application-proof")]
@@ -93,6 +149,49 @@ fn checked_regions(value: &Value, [width, height]: [u32; 2]) -> Result<Vec<Regio
         })
         .collect()
 }
+impl Region {
+    // Round endpoints, not widths. Adjacent views share one boundary.
+    fn physical(self, [w, h]: [u32; 2], [pw, ph]: [u32; 2]) -> Self {
+        let x = |v: u32| (v * pw + w / 2) / w;
+        let y = |v: u32| (v * ph + h / 2) / h;
+        let (left, top) = (self.origin.x, self.origin.y);
+        Self {
+            origin: wgpu::Origin3d {
+                x: x(left),
+                y: y(top),
+                z: 0,
+            },
+            extent: wgpu::Extent3d {
+                width: x(left + self.extent.width) - x(left),
+                height: y(top + self.extent.height) - y(top),
+                depth_or_array_layers: 1,
+            },
+        }
+    }
+}
+#[test]
+fn physical_resolution_preserves_shared_edges_and_checks_bounds() {
+    let mut msg = json!({"protocol":"ink.resolution.v1","width":7,"height":3});
+    let size = resolution(&msg).unwrap().unwrap();
+    let parts = checked_regions(&json!([
+        {"x":0,"y":0,"width":4,"height":4},
+        {"x":4,"y":0,"width":4,"height":4}
+    ]), [8, 4]).unwrap();
+    let left = parts[0].physical([8, 4], size);
+    let right = parts[1].physical([8, 4], size);
+    assert_eq!(left.extent.width, 4);
+    assert_eq!(right.origin.x, left.extent.width);
+    assert_eq!((right.extent.width, right.extent.height), (3, 3));
+    for width in [json!(0), json!(1.5), json!(16385), json!("7")] {
+        msg["width"] = width;
+        assert!(resolution(&msg).is_err());
+    }
+    msg["width"] = json!(16384);
+    msg["height"] = json!(2049);
+    assert!(resolution(&msg).is_err());
+    assert_eq!(resolution(&json!({"protocol":"other"})).unwrap(), None);
+}
+
 struct Subview {
     regions: Vec<Region>,
     updates: assets::Words,
@@ -123,6 +222,7 @@ struct Graphics {
     display: Option<Display>,
     submissions: VecDeque<wgpu::SubmissionIndex>,
     lost: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     _instance: wgpu::Instance,
@@ -143,7 +243,11 @@ fn retain_packet_block(retained: &mut Vec<u32>, bytes: &[u8], limit: usize) {
 }
 
 impl Graphics {
-    fn new(window: Option<&Arc<Window>>, words: &mut assets::Words) -> Result<Self, String> {
+    fn new(
+        window: Option<&Arc<Window>>,
+        words: &mut assets::Words,
+        [width, height]: [u32; 2],
+    ) -> Result<Self, String> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = window
@@ -156,7 +260,6 @@ impl Graphics {
         }))
         .map_err(|e| format!("graphics adapter: {e}"))?;
         let mut descriptor = wgpu::DeviceDescriptor::default();
-        let [width, height] = dimensions();
         RenderFrame::configure_storage(
             [width, height],
             &mut descriptor.required_limits,
@@ -167,7 +270,8 @@ impl Graphics {
         let lost = Arc::new(AtomicBool::new(false));
         let signal = lost.clone();
         device.set_device_lost_callback(move |_, _| signal.store(true, Ordering::Release));
-        let signal = lost.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let signal = failed.clone();
         device.on_uncaptured_error(Arc::new(move |e| {
             eprintln!("Ink graphics error: {e}");
             signal.store(true, Ordering::Release);
@@ -220,30 +324,7 @@ impl Graphics {
             }
             buffers.insert(name.to_owned(), buffer);
         }
-        let refs = buffers
-            .iter()
-            .map(|(name, b)| (name.as_str(), b))
-            .collect::<Vec<_>>();
-        let mut bindings = frame.bind(&device, &refs)?;
-        bindings.track_writes();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Ink rendered frame"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
+        let (bindings, texture, view) = Self::targets(&device, &buffers, &frame, [width, height])?;
         let display = if let (Some(surface), Some(win)) = (surface, window) {
             let size = win.inner_size();
             let mut config = surface
@@ -285,28 +366,94 @@ impl Graphics {
             display,
             submissions: VecDeque::new(),
             lost,
+            failed,
             device,
             queue,
             _instance: instance,
         })
     }
-    fn check(&self) -> Result<(), String> {
-        if self.lost.load(Ordering::Acquire) {
-            Err("graphics device lost".into())
+    fn targets(
+        device: &wgpu::Device,
+        buffers: &BTreeMap<String, wgpu::Buffer>,
+        frame: &RenderFrame,
+        [width, height]: [u32; 2],
+    ) -> Result<(RenderBindings, wgpu::Texture, wgpu::TextureView), String> {
+        let refs = buffers
+            .iter()
+            .map(|(name, b)| (name.as_str(), b))
+            .collect::<Vec<_>>();
+        let mut bindings = frame.bind(device, &refs)?;
+        bindings.track_writes();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ink rendered frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Ok((bindings, texture, view))
+    }
+    fn size(&self) -> [u32; 2] {
+        [self.texture.width(), self.texture.height()]
+    }
+    fn retarget(&mut self, size: [u32; 2]) -> Result<(), String> {
+        if self.size() == size {
+            return Ok(());
+        }
+        self.finish()?;
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let allocation = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let next = RenderFrame::new(&self.device, TextureFormat::Rgba8Unorm, size, &[])
+            .and_then(|frame| {
+                let targets = Self::targets(&self.device, &self.buffers, &frame, size)?;
+                Ok((frame, targets))
+            });
+        let oom = pollster::block_on(allocation.pop());
+        let invalid = pollster::block_on(validation.pop());
+        if let Some(e) = oom.or(invalid) {
+            return Err(format!("application resolution: {e}"));
+        }
+        let (frame, (bindings, texture, view)) = next?;
+        self.frame = frame;
+        self.bindings = bindings;
+        self.texture = texture;
+        self.view = view;
+        self.subview = None;
+        Ok(())
+    }
+    fn check(&self) -> Result<(), DrawError> {
+        if self.failed.load(Ordering::Acquire) {
+            Err(DrawError::Fatal("uncaptured graphics error".into()))
+        } else if self.lost.load(Ordering::Acquire) {
+            Err(DrawError::Interrupted("graphics device lost".into()))
         } else {
             Ok(())
         }
     }
-    fn wait(&self, submission_index: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
+    fn wait(&self, submission_index: Option<wgpu::SubmissionIndex>) -> Result<(), DrawError> {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index,
                 timeout: Some(Duration::from_secs(10)),
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                wgpu::PollError::Timeout => DrawError::Interrupted(e.to_string()),
+                _ => DrawError::Fatal(e.to_string()),
+            })?;
         self.check()
     }
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self) -> Result<(), DrawError> {
         self.wait(None)?;
         self.submissions.clear();
         Ok(())
@@ -318,7 +465,7 @@ impl Graphics {
         present: bool,
         regions: &[Region],
         last: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DrawError> {
         self.check()?;
         if self.submissions.len() >= 2 {
             let previous = self.submissions.pop_front();
@@ -356,7 +503,13 @@ impl Graphics {
             });
             self.frame
                 .draw_with_inputs(&mut encoder, view, &self.bindings, words)?;
+            let physical = [self.texture.width(), self.texture.height()];
+            let logical = dimensions();
             for region in regions {
+                let region = region.physical(logical, physical);
+                if region.extent.width == 0 || region.extent.height == 0 {
+                    continue;
+                }
                 let mut src = scratch.as_image_copy();
                 let mut dst = self.texture.as_image_copy();
                 src.origin = region.origin;
@@ -384,7 +537,7 @@ impl Graphics {
         self.check()
     }
     fn pixels(&mut self) -> Result<Vec<u8>, String> {
-        let [width, height] = dimensions();
+        let [width, height] = self.size();
         let pitch = (width * 4).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Ink frame readback"),
@@ -428,6 +581,30 @@ impl Graphics {
         Ok(result)
     }
 }
+#[test]
+fn presentation_retries_transient_surfaces_but_preserves_fatal_errors() {
+    use wgpu::CurrentSurfaceTexture::*;
+    let mut calls = Vec::new();
+    let outcome = drawable(|configure| {
+        calls.push(configure);
+        if configure { Occluded } else { Outdated }
+    });
+    assert!(matches!(outcome, Ok(None)));
+    assert_eq!(calls, [false, true]);
+    let mut waits = 0;
+    assert!(matches!(
+        drawable(|_| {
+            waits += 1;
+            Timeout
+        }),
+        Err(DrawError::Interrupted(_))
+    ));
+    assert_eq!(waits, 2);
+    assert!(matches!(drawable(|_| Lost), Err(DrawError::Interrupted(_))));
+    assert!(matches!(drawable(|_| Validation), Err(DrawError::Fatal(_))));
+    assert!(matches!(DrawError::from("invalid packet".to_string()), DrawError::Fatal(_)));
+}
+
 fn encode(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -501,6 +678,7 @@ pub struct Renderer {
     window: Option<Arc<Window>>,
     words: assets::Words,
     dirty: BTreeMap<String, usize>,
+    requested: Option<[u32; 2]>,
     views: Vec<Subview>,
     view_words: usize,
     draws: Vec<(u64, u64, Option<&'static str>)>,
@@ -508,7 +686,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(window: Option<Arc<Window>>) -> Result<Self, String> {
         let mut words = assets::Words::new();
-        let host = Graphics::new(window.as_ref(), &mut words)?;
+        let host = Graphics::new(window.as_ref(), &mut words, dimensions())?;
         let frame = &manifest()["frame"];
         let mut draws = vec![];
         for f in std::iter::once(frame).chain(frame.get("fallback")) {
@@ -531,10 +709,24 @@ impl Renderer {
             window,
             words,
             dirty: BTreeMap::new(),
+            requested: None,
             views: Vec::new(),
             view_words: 0,
             draws,
         })
+    }
+    pub fn requests(&mut self, events: &[Value], present: bool) -> Result<(), String> {
+        for event in events {
+            if let Some(size) = resolution(&event["value"])? {
+                self.requested = Some(size);
+            }
+        }
+        if present {
+            if let Some(size) = self.requested.take() {
+                self.host.retarget(size)?;
+            }
+        }
+        Ok(())
     }
     pub fn info(&self) -> Value {
         let adapter = self.host.device.adapter_info();
@@ -607,6 +799,9 @@ impl Renderer {
     // submits it again without running another tick. Keep its base prefixes
     // and subviews until that second submit, exactly as for a failed draw.
     pub fn submit_for_replay(&mut self, present: bool, repeat: bool) -> Result<(), String> {
+        self.try_submit(present, repeat).map_err(String::from)
+    }
+    pub(crate) fn try_submit(&mut self, present: bool, repeat: bool) -> Result<(), DrawError> {
         if present {
             self.check_draws()?;
         }
@@ -632,11 +827,11 @@ impl Renderer {
         self.dirty.clear();
         Ok(())
     }
-    fn draw_subviews(&mut self, present: bool, saved: &mut assets::Words) -> Result<(), String> {
+    fn draw_subviews(&mut self, present: bool, saved: &mut assets::Words) -> Result<(), DrawError> {
         for (i, layer) in self.views.iter().enumerate() {
             let mut dirty = BTreeMap::new();
             for (name, data) in &layer.updates {
-                let prefix = self.words.get_mut(name).ok_or("unknown subview buffer")?;
+                let prefix = self.words.get_mut(name).ok_or_else(|| "unknown subview buffer".to_owned())?;
                 saved.entry(name.clone()).or_insert_with(|| prefix.clone());
                 stage_prefix(
                     prefix,
@@ -660,13 +855,14 @@ impl Renderer {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<(), String> {
-        self.host.finish()
+        self.host.finish().map_err(String::from)
     }
     pub fn pixels(&mut self) -> Result<Vec<u8>, String> {
         self.host.pixels()
     }
     pub fn recover(&mut self) -> Result<(), String> {
-        self.host = Graphics::new(self.window.as_ref(), &mut self.words)?;
+        let size = self.host.size();
+        self.host = Graphics::new(self.window.as_ref(), &mut self.words, size)?;
         self.dirty.clear();
         Ok(())
     }

@@ -2,24 +2,40 @@
 // interval (https://bugzilla.mozilla.org/show_bug.cgi?id=2008103). A single
 // empty submission gives such queues a chance to report progress. It never
 // stands in for completion and never queues another frame or timer.
-export async function drain(queue,closed) {
-  return waitForCompletion(queue,closed,queue.onSubmittedWorkDone());
+export class PresentationTimeout extends Error {}
+export async function drain(queue,closed,watch) {
+  return waitForCompletion(queue,closed,queue.onSubmittedWorkDone(),watch);
 }
-async function waitForCompletion(queue,closed,completion) {
+async function waitForCompletion(queue,closed,completion,watch) {
   const timer=setTimeout(()=>{
     if(!closed()) {
       try{queue.submit([]);}
       catch { /* The original fence and device loss observer remain authoritative. */ }
     }
   },2);
-  try{await completion;}
-  finally{clearTimeout(timer);}
+  // A destroyed device need not settle its old fence promptly. One deadline
+  // per blocked wait, never a timer per queued frame or a replacement fence.
+  let deadline,abort;
+  try{
+    if(!watch)return await completion;
+    const {signal,timeout}=watch;
+    await Promise.race([completion,new Promise((_,reject)=>{
+      abort=()=>reject(signal.reason);
+      if(signal.aborted)return abort();
+      signal.addEventListener('abort',abort,{once:true});
+      if(timeout)deadline=setTimeout(()=>reject(new PresentationTimeout('GPU submission timed out')),timeout);
+    })]);
+  }finally{
+    clearTimeout(timer);
+    if(deadline!==undefined)clearTimeout(deadline);
+    if(abort)watch.signal.removeEventListener('abort',abort);
+  }
 }
 
 // Fence the command buffer when it is submitted. Waiting on a new queue
 // fence at the next draw would also stall on the newer frame and its writes.
 // At most two submissions remain in flight, even across split-screen layers.
-export function submissionWindow(queue,closed){
+export function submissionWindow(queue,closed,watch){
   const entries=[];
   return {
     get busy(){return entries.length!==0;},
@@ -37,7 +53,7 @@ export function submissionWindow(queue,closed){
     async acquire(){
       const first=entries[0];
       if(!first)return;
-      if(!first.ready)await waitForCompletion(queue,closed,first.done);
+      if(!first.ready)await waitForCompletion(queue,closed,first.done,watch);
       if(first.failed)throw first.error;
       if(closed())throw new Error('Closed renderer during submission');
       if(first===entries[0])entries.shift();
@@ -54,14 +70,14 @@ export function submissionWindow(queue,closed){
 // The queue snapshots writeBuffer inputs. Keep at most 32 MiB of startup
 // copies outstanding, including when a single storage buffer is larger.
 // The last partial batch stays ordered before the first draw on this queue.
-export async function seedBuffers(queue,buffers,words,closed,capacity=8*1024*1024) {
+export async function seedBuffers(queue,buffers,words,closed,capacity=8*1024*1024,watch) {
   if(!Number.isSafeInteger(capacity)||capacity<=0)throw new RangeError('Invalid upload window');
   let available=capacity;
   for(const [name,data] of Object.entries(words)) {
     let offset=0;
     while(offset<data.length) {
       if(!available) {
-        await drain(queue,closed);
+        await drain(queue,closed,watch);
         available=capacity;
       }
       if(closed())throw new Error('Closed renderer during initial upload');

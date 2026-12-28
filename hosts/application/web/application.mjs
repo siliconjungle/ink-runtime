@@ -5,6 +5,136 @@ import {createDevice} from './device.mjs';
 import {AssetStore} from './assets.mjs';
 export {createModel,replay} from './model-host.mjs';
 
+// The canvas remains the input target. Attach a description only after
+// the first live focus event, without replacing the embedder's own labels.
+let focusId=0;
+function focusChannel(canvas) {
+  const doc=canvas.ownerDocument;
+  const status=doc.createElement('div');
+  do {status.id='ink-focus-'+(++focusId);} while(doc.getElementById(status.id));
+  status.setAttribute('role','status');
+  status.setAttribute('aria-live','polite');
+  status.setAttribute('aria-atomic','true');
+  status.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;pointer-events:none';
+  canvas.after(status);
+  let previous='',scheduled;
+  function link(active) {
+    const attr='aria-describedby';
+    const ids=(canvas.getAttribute(attr)??'').split(/\s+/).filter(Boolean);
+    if(ids.includes(status.id)===active)return;
+    const next=active?[...ids,status.id]:ids.filter(id=>id!==status.id);
+    if(next.length)canvas.setAttribute(attr,next.join(' '));
+    else canvas.removeAttribute(attr);
+  }
+  function update(controls) {
+    const lines=[];
+    for(const item of controls) {
+      if(!item) return;
+      const {surface,role,label,value,hint,seat,position,total}=item;
+      if(![surface,role,label,value,hint].every(x=>typeof x==='string')||!label||
+         ![seat,position,total].every(x=>Number.isInteger(x)&&x>=0&&x<=0xffffffff))return;
+      const player=seat||controls.length>1?'Player '+(seat+1):'';
+      const order=position&&total>1?position+' of '+total:'';
+      lines.push([player,surface,label,role,value,order,hint].filter(Boolean).join(', '));
+    }
+    const text=lines.join('. ');
+    if(text===previous)return;
+    previous=text;
+    cancelAnimationFrame(scheduled);
+    if(!text){status.textContent='';link(false);return;}
+    // Give the empty live region a rendering opportunity before filling it.
+    // Superseded or dismissed controls must never be spoken later.
+    scheduled=requestAnimationFrame(()=>{
+      status.textContent=text;
+      link(true);
+    });
+  }
+  return {update,close(){cancelAnimationFrame(scheduled);link(false);status.remove();}};
+}
+
+// ink.files.v1 carries bytes, never a filesystem handle. The dialog supplies
+// a fresh trusted activation even when a long model step consumed the first.
+function fileRequest(canvas,v,finish) {
+  const integer=n=>typeof n==='bigint'?Number(n):n;
+  const save=v.operation==='save',bytes=v.bytes,max=4*1024*1024;
+  if((!save&&v.operation!=='open')||typeof v.name!=='string'||
+     !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.[a-zA-Z0-9]{1,12}$/.test(v.name)||
+     !(Array.isArray(bytes)||bytes instanceof Uint32Array||bytes instanceof Uint8Array)||bytes.length>max||(!save&&bytes.length)||
+     !bytes.every(n=>Number.isInteger(integer(n))&&n>=0&&n<=255)) {
+    finish({Err:'Invalid file request'});
+    return;
+  }
+  const dialog=document.createElement('dialog'),cancel=document.createElement('button');
+  const choose=document.createElement(save?'button':'input');
+  const prompt=document.createElement('p');
+  prompt.textContent=save?'Export '+v.name+' ('+bytes.length+' bytes)?':'Open a file (up to 4 MiB)';
+  cancel.textContent='Cancel';
+  dialog.append(prompt,choose,cancel);
+  const close=()=>{
+    dialog.close();
+    dialog.remove();
+    if(canvas.isConnected)canvas.focus({preventScroll:true});
+  };
+  let ended=false;
+  function done(result){
+    if(ended)return;
+    ended=true;
+    close();
+    finish(result);
+  }
+  function start(){
+    choose.disabled=cancel.disabled=true;
+    dialog.oncancel=e=>e.preventDefault();
+  }
+  cancel.onclick=dialog.oncancel=e=>{e.preventDefault();done({Err:'File cancelled'});};
+  if(save){
+    choose.textContent=typeof globalThis.showSaveFilePicker==='function'?'Save as…':'Download';
+    choose.onclick=async e=>{
+      if(!e.isTrusted||ended||choose.disabled)return;
+      start();
+      try {
+        const data=Uint8Array.from(bytes,Number);
+        if(typeof globalThis.showSaveFilePicker!=='function'){
+          const a=document.createElement('a');
+          a.href=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));
+          a.download=v.name;
+          try{a.click();}finally{setTimeout(()=>URL.revokeObjectURL(a.href),6000);}
+          // A download has no confirmation of a successful write.
+          return done({Err:'Download requested'});
+        }
+        const handle=await globalThis.showSaveFilePicker({suggestedName:v.name});
+        if(ended)return;
+        const file=await handle.createWritable();
+        try {
+          if(ended){await file.abort();return;}
+          await file.write(data);
+          if(ended){await file.abort();return;}
+          await file.close();
+        }catch(error){await file.abort().catch(()=>{});throw error;}
+        done({Ok:[]});
+      }catch(error){done({Err:error.name==='AbortError'?'File cancelled':'Cannot write file'});}
+    };
+  }else{
+    choose.type='file';
+    choose.oncancel=()=>done({Err:'File cancelled'});
+    choose.onchange=async e=>{
+      if(!e.isTrusted||ended||choose.disabled)return;
+      start();
+      try {
+        const file=choose.files[0];
+        if(!file)return done({Err:'File cancelled'});
+        if(file.size>max)return done({Err:'File exceeds 4 MiB'});
+        const data=new Uint8Array(await file.arrayBuffer());
+        if(data.length!==file.size)return done({Err:'Cannot read file'});
+        done({Ok:Array.from(data)});
+      }catch{done({Err:'Cannot read file'});}
+    };
+  }
+  document.body.append(dialog);
+  try{dialog.showModal();}catch(error){dialog.remove();throw error;}
+  return ()=>{ended=true;close();};
+}
+
 export async function createApplication(canvas,options={}) {
   const assets=options.assets??new AssetStore(),storage=options.storage??new BrowserStorage();
   // A successful model step can still have no picture, or fail to present.
@@ -13,7 +143,7 @@ export async function createApplication(canvas,options={}) {
   const queue=[];
   const start=performance.now();
   let input,device,model,raf,previous=null,running=false,closed=false,busy=null,overflow=false;
-  let timer;
+  let timer,focus,cancelFile;
   function emit(type,value) {
     if(closed)return;
     if(queue.length>=4096){overflow=true;return;}
@@ -101,6 +231,20 @@ export async function createApplication(canvas,options={}) {
     busy=retry?model.retry():model.step(packet);
     try{
       const result=await busy;
+      if(options.live!==false&&!closed&&!model.closed&&result?.events?.length){
+        let gesture=packet?.events?.some(e=>(e.type==='Key'||e.type==='Button')&&e.value?.down===true&&!e.value.repeat);
+        for(const {value:v} of result.events){
+          if(v?.protocol!=='ink.files.v1')continue;
+          const token=typeof v.token==='bigint'?Number(v.token):v.token;
+          if(!Number.isInteger(token)||token<0||token>0xffffffff){fault('File','Invalid file token');continue;}
+          const reply=result=>emit('Completion',{token,result});
+          if(cancelFile||!gesture){reply({Err:'File action required'});continue;}
+          gesture=false;
+          try{
+            cancelFile=fileRequest(canvas,v,result=>{cancelFile=null;reply(result);});
+          }catch{reply({Err:'File picker unavailable'});}
+        }
+      }
       if (result&&!result.present)await device.flush(false);
       if(model.closed)pause();
       return result;
@@ -116,7 +260,10 @@ export async function createApplication(canvas,options={}) {
       const sequence=Number(BigInt(model.version)&0xffffffffn);
       timer?.begin(time,sequence);
       const result=await advance({sequence,dt,events:drain()});
-      timer?.finish(manifest.render_size.width,manifest.render_size.height,canvas);
+      if(timer){
+        const size=device.resolution??manifest.render_size;
+        timer.finish(size.width,size.height,canvas);
+      }
       options.onFrame?.(result);
       if(model.closed){await close();return;}
       schedule();
@@ -126,7 +273,8 @@ export async function createApplication(canvas,options={}) {
   function present(){
     const submitted=timer?timer.present():device.flush(true);
     if(!startup)return submitted;
-    return Promise.resolve(submitted).then(()=>{
+    return Promise.resolve(submitted).then(drawn=>{
+      if(drawn===false||closed)return;
       const notify=startup;
       startup=undefined;
       notify?.('ready');
@@ -134,20 +282,33 @@ export async function createApplication(canvas,options={}) {
   }
   async function close(){
     if(closed)return;
+    cancelFile?.();cancelFile=null;
     closed=true;pause();timer?.close();timer=null;input?.close();
     if(busy)await busy.catch(()=>{});
+    focus?.close();
     device?.close();model?.close();assets.close();
     await Promise.allSettled([audio.close(),storage.close()]);
   }
   try{
     if(options.live!==false)document.title=manifest.title;
     startup?.('assets');
-    device=await createDevice(canvas,assets,{api:options.api,onBuffersReady:()=>startup?.('graphics'),onDevice:available=>{
-      timer?.boundary();emit('Device',available);
+    device=await createDevice(canvas,assets,{api:options.api,presentationTimeoutMs:options.presentationTimeoutMs,
+      onBuffersReady:()=>startup?.('graphics'),onDevice:available=>{
+      previous=null;timer?.boundary();emit('Device',available);
     },onFault:fault});
     const accept=options.onEvent??(event=>canvas.dispatchEvent(new CustomEvent('ink-event',{detail:event,cancelable:true})));
     const onEvent=async event=>{
       if(await accept(event)===false)return false;
+      if(event.value?.protocol==='ink.resolution.v1'){
+        try{device.requestResolution(event.value);}catch(e){fault('Resolution',e.message??e);}
+      }
+      if(!closed && options.live!==false && event.value?.protocol==='ink.focus.v1' &&
+         Array.isArray(event.value.controls)){
+        try{
+          focus??=focusChannel(canvas);
+          focus.update(event.value.controls);
+        }catch(e){fault('Accessibility',e.message??e);}
+      }
       if(event.value?.protocol==='ink.frame.v1'){
         try{await report(event);}catch(e){fault('FrameReport',e.message??e);}
       }

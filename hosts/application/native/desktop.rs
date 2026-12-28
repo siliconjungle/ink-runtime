@@ -1,7 +1,7 @@
 use crate::{
     assets,
     audio::Audio,
-    gpu::Renderer,
+    gpu::{DrawError, Renderer},
     input::Inputs,
     manifest,
     model::{self, Command, Input, Model},
@@ -21,6 +21,107 @@ use winit::{
     window::{Window, WindowId},
 };
 
+// Only the native picker owns a path. Names in requests are suggestions,
+// never arguments to filesystem APIs. Do not include OS paths in errors.
+fn transfer_file(v: &Value) -> Result<Vec<u8>, &'static str> {
+    let save = match v["operation"].as_str() {
+        Some("open") => false,
+        Some("save") => true,
+        _ => return Err("Invalid file operation"),
+    };
+    let name = v["name"].as_str().ok_or("Invalid file name")?;
+    let (stem, ext) = name.split_once('.').ok_or("Invalid file name")?;
+    if !(1..=64).contains(&stem.len())
+        || !stem.as_bytes()[0].is_ascii_alphanumeric()
+        || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !(1..=12).contains(&ext.len())
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("Invalid file name");
+    }
+    let data = v["bytes"].as_array().ok_or("Invalid file bytes")?;
+    if data.len() > crate::storage::MAX || (!save && !data.is_empty()) {
+        return Err("Invalid file size");
+    }
+    let bytes = data.iter().map(|n| n.as_u64().and_then(|x| u8::try_from(x).ok())
+        .ok_or("Invalid file byte")).collect::<Result<Vec<_>, _>>()?;
+    pick_file(save, name, &bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_file(save: bool, name: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::process::Command;
+    // Fixed Standard Additions dialogs only. The suggested name is passed
+    // as data, never interpolated into code or evaluated by a shell.
+    let picker = if save {
+        r#"on run argv
+            try
+                return POSIX path of (choose file name with prompt "Export to a new file" default name (item 1 of argv))
+            on error number -128
+                return ""
+            end try
+        end run"#
+    } else {
+        r#"on run argv
+            try
+                return POSIX path of (choose file with prompt "Open a file (up to 4 MiB)")
+            on error number -128
+                return ""
+            end try
+        end run"#
+    };
+    let output = Command::new("/usr/bin/osascript").args(["-e", picker, name])
+        .output().map_err(|_| "File picker unavailable")?;
+    if !output.status.success() {
+        return Err("File picker unavailable");
+    }
+    let result = std::str::from_utf8(&output.stdout).map_err(|_| "Invalid file selection")?;
+    let path = result.strip_suffix('\n').ok_or("Invalid file selection")?;
+    if path.is_empty() {
+        return Err("File cancelled");
+    }
+    if !std::path::Path::new(path).is_absolute() || path.contains('\n') || path.contains('\r') {
+        return Err("Invalid file selection");
+    }
+    if save {
+        // Never follow a link or replace an existing document on export.
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => "Choose a new file name",
+                _ => "Cannot create file",
+            })?;
+        file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|_| "Cannot write file")?;
+        return Ok(Vec::new());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "Cannot read file")?;
+    if !metadata.is_file() {
+        return Err("Choose a regular file");
+    }
+    let max = crate::storage::MAX as u64;
+    if metadata.len() > max {
+        return Err("File exceeds 4 MiB");
+    }
+    let file = File::open(path).map_err(|_| "Cannot open file")?;
+    let opened = file.metadata().map_err(|_| "Cannot read file")?;
+    if !opened.is_file() || metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
+        return Err("File selection changed");
+    }
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data).map_err(|_| "Cannot read file")?;
+    if data.len() as u64 != metadata.len() {
+        return Err("File changed while reading");
+    }
+    Ok(data)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pick_file(_: bool, _: &str, _: &[u8]) -> Result<Vec<u8>, &'static str> {
+    Err("File picker unavailable")
+}
+
 struct Desktop {
     model: Model,
     renderer: Option<Renderer>,
@@ -35,6 +136,8 @@ struct Desktop {
     trace: Option<VecDeque<Input>>,
     prefetched: BTreeSet<String>,
     suspended: bool,
+    #[cfg(target_os = "macos")]
+    focus: Focus,
 }
 fn frame_interval(timed: bool, millihertz: Option<u32>) -> Duration {
     // Legacy applications count host calls. Only elapsed-time applications
@@ -81,6 +184,137 @@ fn volume(v: &Value) -> Result<f32, String> {
     v.as_f64()
         .map(|v| v as f32)
         .ok_or("expected audio gain".into())
+}
+
+// Consume only the opt-in protocol, after the existing event sink accepts it.
+// Empty controls dismiss the current focus without speaking a blank string.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Focus(String);
+
+#[cfg(any(target_os = "macos", test))]
+impl Focus {
+    fn update(&mut self, event: &Value) -> Option<&str> {
+        let message = event.get("value")?;
+        if message.get("protocol")?.as_str()? != "ink.focus.v1" {
+            return None;
+        }
+        let controls = message.get("controls")?.as_array()?;
+        let mut lines = Vec::new();
+        for item in controls {
+            let seat = id(&item["seat"]).ok()?;
+            let position = id(&item["position"]).ok()?;
+            let total = id(&item["total"]).ok()?;
+            let label = item["label"].as_str()?;
+            if label.is_empty() {
+                return None;
+            }
+            let player = if seat != 0 || controls.len() > 1 {
+                format!("Player {}", u64::from(seat) + 1)
+            } else {
+                String::new()
+            };
+            let order = if position > 0 && total > 1 {
+                format!("{position} of {total}")
+            } else {
+                String::new()
+            };
+            let fields = [
+                player.as_str(), item["surface"].as_str()?, label,
+                item["role"].as_str()?, item["value"].as_str()?,
+                order.as_str(), item["hint"].as_str()?,
+            ];
+            lines.push(fields.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "));
+        }
+        let text = lines.join(". ");
+        if self.0 == text {
+            return None;
+        }
+        self.0 = text;
+        (!self.0.is_empty()).then_some(self.0.as_str())
+    }
+}
+
+#[test]
+fn live_focus_changes_and_dismissal() {
+    let mut focus = Focus::default();
+    let mut event = json!({"value":{"protocol":"ink.focus.v1","controls":[{
+        "seat":0,"surface":"Audio","role":"slider","label":"Volume",
+        "value":"75%","hint":"","position":1,"total":3
+    }]}});
+    assert_eq!(focus.update(&event), Some("Audio, Volume, slider, 75%, 1 of 3"));
+    assert_eq!(focus.update(&event), None);
+    event["value"]["controls"][0]["value"] = json!("80%");
+    assert_eq!(focus.update(&event), Some("Audio, Volume, slider, 80%, 1 of 3"));
+    assert_eq!(focus.update(&json!({"value":{"protocol":"ink.frame.v1"}})), None);
+    assert_eq!(focus.update(&event), None);
+    let clear = json!({"value":{"protocol":"ink.focus.v1","controls":[]}});
+    assert_eq!(focus.update(&clear), None);
+    assert!(focus.update(&event).is_some());
+}
+
+// AppKit's application-level announcement leaves first responder untouched.
+// Called only on the live winit event-loop thread after window creation.
+#[cfg(target_os = "macos")]
+fn announce(text: &str) {
+    use std::ffi::c_void;
+    use std::ptr::{addr_of, null};
+    type Object = *const c_void;
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSApp: Object;
+        static NSAccessibilityAnnouncementRequestedNotification: Object;
+        static NSAccessibilityAnnouncementKey: Object;
+        static NSAccessibilityPriorityKey: Object;
+        fn NSAccessibilityPostNotificationWithUserInfo(app: Object, name: Object, info: Object);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        // Only the addresses of these opaque callback tables are passed to CF.
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFStringCreateWithBytes(
+            allocator: Object, bytes: *const u8, len: isize, encoding: u32, external: u8,
+        ) -> Object;
+        fn CFNumberCreate(allocator: Object, kind: isize, value: Object) -> Object;
+        fn CFDictionaryCreate(
+            allocator: Object, keys: *const Object, values: *const Object, count: isize,
+            key_callbacks: Object, value_callbacks: Object,
+        ) -> Object;
+        fn CFRelease(value: Object);
+    }
+    // SAFETY: NSString, NSNumber and NSDictionary are toll-free bridged.
+    // CF copies the borrowed bytes and number and retains both dictionary
+    // entries. Balance each successful Create even on allocation failure.
+    unsafe {
+        if NSApp.is_null() {
+            return;
+        }
+        let string = CFStringCreateWithBytes(null(), text.as_ptr(), text.len() as isize, 0x08000100, 0);
+        if string.is_null() {
+            return;
+        }
+        let medium: i32 = 50; // NSAccessibilityPriorityMedium
+        let number = CFNumberCreate(null(), 3, addr_of!(medium).cast()); // kCFNumberSInt32Type
+        if !number.is_null() {
+            let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+            let values = [string, number];
+            let info = CFDictionaryCreate(
+                null(), keys.as_ptr(), values.as_ptr(), 2,
+                addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+                addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+            );
+            if !info.is_null() {
+                NSAccessibilityPostNotificationWithUserInfo(
+                    NSApp, NSAccessibilityAnnouncementRequestedNotification, info,
+                );
+                CFRelease(info);
+            }
+            CFRelease(number);
+        }
+        CFRelease(string);
+    }
 }
 
 impl Desktop {
@@ -199,8 +433,55 @@ impl Desktop {
         let frame = if self.trace.is_some() {
             self.model.step(&input, |_| Ok(()))?
         } else {
-            self.model.step(&input, model::stdout_event)?
+            let frame = self.model.step(&input, |event| {
+                if event["value"]["protocol"] == "ink.files.v1" {
+                    return Ok(());
+                }
+                model::stdout_event(event)?;
+                #[cfg(target_os = "macos")]
+                if let Some(text) = self.focus.update(event) {
+                    announce(text);
+                }
+                Ok(())
+            })?;
+            // Only the committed frame can request a dialog. Acknowledging
+            // an older event on restore or replay must not reopen a file.
+            let mut gesture = input.events.iter().any(|e| {
+                matches!(e.kind.as_str(), "Key" | "Button")
+                    && e.value["down"] == true && e.value["repeat"] != true
+            });
+            for event in &frame.events {
+                let v = &event["value"];
+                if v["protocol"] != "ink.files.v1" {
+                    continue;
+                }
+                let Ok(token) = id(&v["token"]) else {
+                    self.input.fault("File", "Invalid file token");
+                    continue;
+                };
+                let result = if gesture {
+                    gesture = false;
+                    let transfer = transfer_file(v);
+                    self.last = Some(Instant::now());
+                    match transfer {
+                        Ok(bytes) => json!({"Ok":bytes}),
+                        Err(reason) => json!({"Err":reason}),
+                    }
+                } else {
+                    json!({"Err":"File action required"})
+                };
+                self.input.emit("Completion", json!({"token":token,"result":result}));
+            }
+            frame
         };
+        if let Err(e) = self
+            .renderer
+            .as_mut()
+            .unwrap()
+            .requests(&frame.events, frame.present)
+        {
+            self.input.fault("Resolution", &e);
+        }
         let mut running = true;
         for effect in frame.commands {
             let (operation, outcome) = match effect {
@@ -223,12 +504,18 @@ impl Desktop {
             }
         }
         let graphics = self.renderer.as_mut().ok_or("inactive renderer")?;
-        if let Err(error) = graphics.submit(frame.present) {
-            self.input.emit("Device", json!(false));
-            self.input.fault("Present", &error);
-            graphics.recover()?;
-            self.input.emit("Device", json!(true));
-            graphics.submit(frame.present)?;
+        match graphics.try_submit(frame.present, false) {
+            Ok(()) => {}
+            Err(DrawError::Fatal(error)) => return Err(error),
+            Err(DrawError::Interrupted(error)) => {
+                self.input.emit("Device", json!(false));
+                self.input.fault("Present", &error);
+                graphics.recover()?;
+                graphics.submit(frame.present)?;
+                self.input.emit("Device", json!(true));
+                // Exclude the recovery pause from the next simulation tick.
+                self.last = None;
+            }
         }
         if !running || self.trace.as_ref().is_some_and(VecDeque::is_empty) {
             graphics.finish()?;
@@ -337,6 +624,8 @@ pub fn run(trace: Option<Vec<Input>>) -> Result<(), String> {
         trace: trace.map(VecDeque::from),
         prefetched: BTreeSet::new(),
         suspended: false,
+        #[cfg(target_os = "macos")]
+        focus: Focus::default(),
     };
     events.run_app(&mut desktop).map_err(|e| e.to_string())?;
     desktop.failure.map_or(Ok(()), Err)

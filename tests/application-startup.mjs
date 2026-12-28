@@ -11,7 +11,7 @@ test('the distributed page shows work before the model loads and surfaces import
   const text=await readFile(new URL('../hosts/application/web/index.html',import.meta.url),'utf8');
   const code=text.split('<script type="module">')[1].split('</script>')[0];
   assert.match(text,/id="loading" role="status"/);
-  const nodes={loading:{},stage:{},error:{},surface:{style:{},setAttribute(k,v){this[k]=v;}}};
+  const nodes={loading:{},stage:{},error:{},surface:{style:{},getAttribute:()=> '10000',setAttribute(k,v){this[k]=v;}}};
   const fake={document:{getElementById:id=>nodes[id]},location:'https://example.invalid/'};
   for(const [name,value] of Object.entries(fake)){
     const prior=Object.getOwnPropertyDescriptor(globalThis,name);
@@ -29,9 +29,12 @@ test('the distributed page shows work before the model loads and surfaces import
   await import(entry.href);
   assert.match(nodes.stage.textContent,/graphics/);
   assert.ok(!nodes.loading.hidden);
+  assert.equal(nodes.surface.started.presentationTimeoutMs,10000);
   nodes.surface.started.onStartup('ready');
   assert.equal(nodes.loading.hidden,true);
   assert.equal(nodes.surface['aria-busy'],'false');
+  nodes.surface.started.onFault({operation:'Device',message:'failed replacement'});
+  assert.equal(nodes.error.textContent,'failed replacement');
   await writeFile(join(dir,'broken.mjs'),code.replace('./manifest.mjs','./absent.mjs'));
   nodes.loading.hidden=false;
   await import(pathToFileURL(join(dir,'broken.mjs')));
@@ -73,6 +76,9 @@ test('startup waits for presentation, reports failure and finishes exactly once'
   await app.step(false);
   await app.step(true);
   assert.deepEqual(errors,[{operation:'Present',message:'lost'}]);
+  canvas.submit=()=>false;
+  await app.step(true);
+  assert.deepEqual(events,['assets','graphics','model']);
   let release;
   canvas.submit=()=>new Promise(resolve=>{release=resolve;});
   const pending=app.step(true);

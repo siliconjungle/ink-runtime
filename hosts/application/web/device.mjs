@@ -1,10 +1,21 @@
 import manifest from './manifest.mjs';
-import {drain,seedBuffers,submissionWindow} from './queue.mjs';
+import {PresentationTimeout,drain,seedBuffers,submissionWindow} from './queue.mjs';
 import * as render from './render.mjs';
 import {sourceWords} from './assets.mjs';
 
 const {width,height}=manifest.render_size;
-const extent={width,height,depthOrArrayLayers:1};
+// Same envelope as application configuration. Exact WASM integers arrive as BigInt.
+function dimension(n){
+  if(typeof n==='bigint')n=Number(n);
+  if(!Number.isInteger(n)||n<1||n>16384)throw new RangeError('Invalid render dimension');
+  return n;
+}
+function physical(regions,size){
+  if(!regions||size===manifest.render_size)return regions;
+  const x=i=>Math.round(i*size.width/width),y=i=>Math.round(i*size.height/height);
+  return regions.map(r=>({x:x(r.x),y:y(r.y),width:x(r.x+r.width)-x(r.x),height:y(r.y+r.height)-y(r.y)}))
+    .filter(r=>r.width&&r.height);
+}
 
 // Match the native host. Regions are expressed in the application's
 // render resolution, independently of the CSS or swap-chain size.
@@ -19,22 +30,39 @@ export function checkedRegions(regions) {
 }
 
 
-async function gpuFrame(canvas,words,adapter,notify,wordsInFlight) {
+class Interrupted extends Error {}
+async function gpuFrame(canvas,words,adapter,notify,wordsInFlight,timeout,onFault,{width,height}) {
+  let extent={width,height,depthOrArrayLayers:1};
   const format=navigator.gpu.getPreferredCanvasFormat();
   const request=render.renderDeviceOptions?.(adapter.limits,width,height)??{};
   const device=await adapter.requestDevice(request);
   const allocations=[];
-  let frame,context,closed=false;
+  const stop=new AbortController();
+  const watch={signal:stop.signal,timeout};
+  let fatal;
+  let frame,output,composite,context,closed=false;
   function close(){
     if (closed)return;
     closed=true;
-    frame?.close();context?.unconfigure();
+    stop.abort(new Interrupted('Graphics device closed'));
+    frame?.close();output?.destroy();composite?.destroy();context?.unconfigure();
     for (const resource of allocations)resource.destroy();
     device.destroy();
   }
   function own(resource){allocations.push(resource);return resource;}
-  device.lost.then(info=>{if(!closed)notify(info.message||info.reason);});
-  device.addEventListener('uncapturederror',e=>{e.preventDefault();if(!closed)notify(e.error.message);});
+  device.lost.then(info=>{
+    if(closed||fatal)return;
+    const message=info.message||info.reason;
+    stop.abort(new Interrupted(message));
+    notify(message);
+  });
+  device.addEventListener('uncapturederror',e=>{
+    if(closed)return;
+    e.preventDefault();
+    fatal=new Error(e.error.message);
+    stop.abort(fatal);
+    onFault('Device',fatal.message);
+  });
   try {
     device.pushErrorScope('validation');
     frame=await render.createRenderFrame(device,format,width,height);
@@ -50,27 +78,54 @@ async function gpuFrame(canvas,words,adapter,notify,wordsInFlight) {
     // The initial copies cover all earlier edits. Seeding can yield between
     // chunks, so writes during recovery must still reach the next flush.
     wordsInFlight.clear();
-    await seedBuffers(device.queue,buffers,words,()=>closed);
-    const bindings=frame.bind(buffers,words,true);
+    await seedBuffers(device.queue,buffers,words,()=>closed,undefined,watch);
+    let bindings=frame.bind(buffers,words,true);
     const copies=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC;
-    const output=own(device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|copies}));
-    let composite;
-    const view=output.createView();
+    const target=size=>device.createTexture({size,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|copies});
+    output=target(extent);
+    let view=output.createView();
     const error=await device.popErrorScope();
     if (error)throw new Error(error.message);
+    stop.signal.throwIfAborted();
     context=canvas.getContext('webgpu');
     if(!context) throw new Error('WebGPU canvas context unavailable');
     context.configure({device,format,alphaMode:'opaque',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST});
-    const pending=submissionWindow(device.queue,()=>closed);
-    let pendingWrites=true;
+    const pending=submissionWindow(device.queue,()=>closed,watch);
+    let pendingWrites=true,first=true;
     async function flush() {
+      if(fatal)throw fatal;
       if(pending.busy||pendingWrites){
-        await drain(device.queue,()=>closed);
+        await drain(device.queue,()=>closed,watch);
         pending.reset();
         pendingWrites=false;
       }
     }
     return {close,device,flush,
+      async resize(size){
+        await flush();
+        if(closed)throw new Error('Closed renderer');
+        // Keep the device, uploaded buffers and query objects. Stage new
+        // attachments before releasing the last working frame.
+        const next={...size,depthOrArrayLayers:1};
+        let graph,image,bound,destination;
+        device.pushErrorScope('validation');
+        device.pushErrorScope('out-of-memory');
+        try{
+          try{
+            graph=await render.createRenderFrame(device,format,size.width,size.height);
+            bound=graph.bind(buffers,words,true);
+            image=target(next);
+            destination=image.createView();
+          }finally{
+            const [oom,invalid]=await Promise.all([device.popErrorScope(),device.popErrorScope()]);
+            if(oom||invalid)throw new Error((oom??invalid).message);
+          }
+          if(closed)throw new Error('Closed renderer');
+        }catch(e){graph?.close();image?.destroy();throw e;}
+        frame.close();output.destroy();composite?.destroy();composite=null;
+        frame=graph;bindings=bound;output=image;view=destination;
+        extent=next;width=size.width;height=size.height;
+      },
       upload(name,words) {
         device.queue.writeBuffer(buffers[name],0,words);
         if(words.byteLength)bindings.invalidate?.(name);
@@ -78,10 +133,11 @@ async function gpuFrame(canvas,words,adapter,notify,wordsInFlight) {
       },
       async draw(regions=null,last=true){
         if(pending.full)await pending.acquire();
+        stop.signal.throwIfAborted();
         const encoder=device.createCommandEncoder();
         const commit=frame.draw(encoder,view,bindings);
         if(regions||!last){
-          composite??=own(device.createTexture({size:extent,format,usage:copies}));
+          composite??=device.createTexture({size:extent,format,usage:copies});
           if(!regions)encoder.copyTextureToTexture({texture:output},{texture:composite},extent);
           else for(const {x,y,width,height} of regions){
             const origin={x,y};
@@ -93,6 +149,10 @@ async function gpuFrame(canvas,words,adapter,notify,wordsInFlight) {
         device.queue.submit([encoder.finish()]);
         commit?.();
         pending.submitted();
+        if(last&&first&&timeout){
+          await flush();
+          first=false;
+        }
       },
       async pixels(){
         const pitch=Math.ceil(width*4/256)*256;
@@ -123,7 +183,9 @@ function samePrefix(array,values,length) {
   return true;
 }
 
-export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFault=()=>{},onBuffersReady,budgets={}}={}) {
+export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFault=()=>{},onBuffersReady,budgets={},presentationTimeoutMs=0}={}) {
+  if(!Number.isSafeInteger(presentationTimeoutMs)||presentationTimeoutMs<0||presentationTimeoutMs>2147483647)
+    throw new RangeError('Invalid presentation timeout');
   const allowed=manifest.web_graphics;
   if(!['auto','webgpu','webgl2'].includes(api) || (api!=='auto' && allowed!=='both' && api!==allowed))throw new Error('Graphics API not in application bundle');
   const words=await sourceWords(store);
@@ -161,8 +223,9 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   const requests=[];
   for(const f of [manifest.frame,manifest.frame.fallback])if(f)
     for(const p of f.passes)requests.push(p.draw);
+  let resolution=manifest.render_size,requested=null;
   canvas.width=width;canvas.height=height;
-  let closed=false, lost=false, active, recovering, context, generation=0;
+  let closed=false, lost=false, submitting=false, active, recovering, context, generation=0;
   const auto=api==='auto';
   let adapter;
   if(api!=='webgl2' && allowed!=='webgl2') {
@@ -186,7 +249,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     lost=true;generation++;
     active?.close();active=null;
     onDevice(false,message);
-    if(recreate)recover().catch(e=>onFault('Device',e.message));
+    if(recreate&&!submitting)recover().catch(e=>onFault('Device',e.message));
   }
   async function initialize(){
     if(closed)throw new Error('Closed renderer');
@@ -197,10 +260,11 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
       const selected=adapter??await navigator.gpu?.requestAdapter();
       if(!selected)throw new Error('WebGPU adapter unavailable during recovery');
       adapter=null;
-      ready=await gpuFrame(canvas,words,selected,onLoss,wordsInFlight);
+      if(closed||generation!==token)throw new Error('Stale graphics initialization');
+      ready=await gpuFrame(canvas,words,selected,onLoss,wordsInFlight,presentationTimeoutMs,onFault,resolution);
     }else{
       if(context.isContextLost())throw new Error('WebGL2 context is still lost');
-      ready=createGLFrame(context,width,height,words,budgets);
+      ready=createGLFrame(context,resolution.width,resolution.height,words,budgets);
       wordsInFlight.clear();
     }
     if(closed||generation!==token){ready.close();throw new Error('Stale graphics initialization');}
@@ -219,12 +283,56 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     views.length=0;viewWords=0;
     for(const name of Object.keys(words))delete words[name];
   }
+  async function submit(target,layers,present){
+    // The first draw supplies the full background. The same graph and
+    // immutable GPU buffers serve every later draw, in command order.
+    const n=layers?.length??0;
+    for(let i=0;i<=n;i++){
+      const layer=i===0?null:layers[i-1];
+      // A view may restore the base values after an intervening view.
+      if(layer)for(const [name,data] of layer.uploads)writePrefix(name,words[name],data);
+      if(!target||target!==active)continue;
+      for(const [name,length] of wordsInFlight){
+        const data=words[name];
+        // The packed WebGL texture path requires a complete allocation.
+        target.upload(name,api==='webgpu'&&length<data.length?data.subarray(0,length):data);
+      }
+      wordsInFlight.clear();
+      if(present) {
+        for(const draw of requests){
+          if(draw.index16!=null){
+            // The standalone WebGPU renderer validates the selected packet
+            // immediately before encoding. WebGL shares the same bounds.
+            if(api==='webgl2')render.validateIndexed16(words[draw.packed_count],words[draw.index16].length);
+            continue;
+          }
+          const count=draw.packed_count===null?draw.instances:words[draw.packed_count][0];
+          if(draw.vertices*count>67108864)throw new Error('Application draw exceeds vertex budget');
+        }
+        await target.draw(physical(layer?.regions??null,resolution),i===n);
+      }
+    }
+    if(!target)return false;
+    if(target!==active&&api==='webgpu'&&presentationTimeoutMs)
+      throw new Interrupted('Renderer replaced during presentation');
+    if(target!==active)return false;
+    if(!present)await target.flush?.();
+    return target===active;
+  }
   try{await recover();}catch(e){close();throw e;}
   return Object.freeze({
     get api(){return api;},
     get available(){return !closed&&!lost;},
     get hardware(){return active?.device??context;},
     recover,close,
+    get resolution(){return {...resolution};},
+    requestResolution(value){
+      const w=dimension(value.width),h=dimension(value.height);
+      const side=Math.min(budgets.maxTextureDimension2D??Infinity,active?.device?.limits?.maxTextureDimension2D??Infinity);
+      if(w*h>33554432||Math.max(w,h)>side)
+        throw new RangeError('Render resolution exceeds budget');
+      requested={width:w,height:h};
+    },
     subview(regions) {
       if(closed)throw new Error('Closed renderer');
       if(views.length>=7)throw new RangeError('Too many application subviews');
@@ -247,40 +355,60 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     },
     async flush(present=false) {
       if(closed)throw new Error('Closed renderer');
-      const target=active;
-      const layers=views.length?views.splice(0):null;
-      viewWords=0;
-      // The first draw supplies the full background. The same graph and
-      // immutable GPU buffers serve every later draw, in command order.
-      const n=layers?.length??0;
-      for(let i=0;i<=n;i++){
-        const layer=i===0?null:layers[i-1];
-        // A view may restore the base values after an intervening view.
-        if(layer)for(const [name,data] of layer.uploads)writePrefix(name,words[name],data);
-        if(!target||target!==active)continue;
-        for(const [name,length] of wordsInFlight){
-          const data=words[name];
-          // The packed WebGL texture path requires a complete allocation.
-          target.upload(name,api==='webgpu'&&length<data.length?data.subarray(0,length):data);
-        }
-        wordsInFlight.clear();
-        if(present) {
-          for(const draw of requests){
-            if(draw.index16!=null){
-              // The standalone WebGPU renderer validates the selected packet
-              // immediately before encoding. WebGL shares the same bounds.
-              if(api==='webgl2')render.validateIndexed16(words[draw.packed_count],words[draw.index16].length);
-              continue;
+      const resizing=active;
+      if(present&&resizing&&requested){
+        const size=requested;
+        requested=null;
+        if(size.width!==resolution.width||size.height!==resolution.height){
+          try{
+            await resizing.resize(size);
+            if(resizing===active){
+              resolution=size;
+              // Only the backing store changes. CSS and input stay logical.
+              canvas.width=size.width;canvas.height=size.height;
             }
-            const count=draw.packed_count===null?draw.instances:words[draw.packed_count][0];
-            if(draw.vertices*count>67108864)throw new Error('Application draw exceeds vertex budget');
+          }catch(e){
+            if(resizing!==active&&!closed)requested??=size;
+            else if(!closed)onFault('Resolution',e.message??e);
           }
-          await target.draw(layer?.regions??null,i===n);
         }
       }
-      if(!target||target!==active)return false;
-      if(!present)await target.flush?.();
-      return target===active;
+      const layers=views.length?views.splice(0):null;
+      viewWords=0;
+      if(api!=='webgpu'||!presentationTimeoutMs){
+        try{return await submit(active,layers,present);}
+        catch(error){
+          // A loss while waiting for an old fence is a skipped frame.
+          // Eager recovery is already running for the default host.
+          if(error instanceof Interrupted&&!closed)return false;
+          throw error;
+        }
+      }
+      // Retain only words that the subviews can overwrite. Recovery may
+      // already have seeded from a later layer, so restore via dirty writes.
+      const base=layers&&new Map();
+      if(layers)for(const layer of layers)for(const [name,data] of layer.uploads){
+        if((base.get(name)?.length??0)<data.length)base.set(name,words[name].slice(0,data.length));
+      }
+      if(recovering)await recovering;
+      const target=active;
+      // A loss outside a draw recovers eagerly. During this transaction
+      // the caller owns the only retry, including a loss on the replacement.
+      submitting=true;
+      try{return await submit(target,layers,present);}
+      catch(error){
+        if(closed||!(error instanceof Interrupted||error instanceof PresentationTimeout))throw error;
+        if(target===active)invalidate(error.message,false);
+        if(base)for(const [name,data] of base)writePrefix(name,words[name],data);
+        await recover();
+        // Only the GPU work repeats. Never retry the committed model step,
+        // input, storage writes, audio, or application events.
+        try{return await submit(active,layers,present);}
+        catch(retry){
+          if(retry instanceof PresentationTimeout)invalidate(retry.message,false);
+          throw retry;
+        }
+      }finally{submitting=false;}
     },
     async pixels(){if(!active)throw new Error('Renderer unavailable');return active.pixels();},
   });

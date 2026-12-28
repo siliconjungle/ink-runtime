@@ -40,8 +40,9 @@ try{
   surface.style.width=manifest.size.width+'px';
   surface.style.aspectRatio=manifest.size.width+'/'+manifest.size.height;
   const api=new URL(location).searchParams.get('api')??'auto';
-  await createApplication(surface,{api,onStartup,onFault:issue=>{
-    if(issue.operation==='Step'||(!loading.hidden&&issue.operation==='Present'))report(issue);
+  const presentationTimeoutMs=Number(surface.getAttribute('data-ink-presentation-timeout-ms')??0);
+  await createApplication(surface,{api,presentationTimeoutMs,onStartup,onFault:issue=>{
+    if(['Step','Present','Device'].includes(issue.operation))report(issue);
   }});
 }catch(error){report(error);}
 </script>

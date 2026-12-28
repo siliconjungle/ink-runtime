@@ -103,13 +103,15 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
   }));
   if (!frame || width>limit || height>limit) throw new Error('WebGL2 render target limit');
   const free=[];
+  let targets=[];
+  function release(list){for(const drop of list.reverse())drop();}
   let closed=false;
-  function own(create,destroy) {
+  function own(create,destroy,list=free) {
     const value=create();
     if (!value) throw new Error('WebGL2 resource allocation failed');
-    free.push(()=>destroy(value));return value;
+    list.push(()=>destroy(value));return value;
   }
-  function close(){if(!closed){closed=true;for(const release of free.reverse())release();}}
+  function close(){if(!closed){closed=true;release(targets);release(free);}}
   function check() {
     if(closed||gl.isContextLost())throw new Error('WebGL2 context unavailable');
     const code=gl.getError();if(code!==gl.NO_ERROR)throw new Error('WebGL2 error '+code);
@@ -121,19 +123,23 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
     return out;
   }
   try{
-    const textures=new Map(),buffers=new Map();
+    let textures=new Map();
+    const buffers=new Map();
     const vao=own(()=>gl.createVertexArray(),v=>gl.deleteVertexArray(v));
     gl.bindVertexArray(vao);
-    for(const desc of [...frame.textures,{name:'surface',scale:1,format:'Rgba8Unorm'}]) {
-      const format=attachmentFormat(gl,desc.format);
-      const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
-      gl.bindTexture(gl.TEXTURE_2D,texture);
-      const {w,h,kind}=extent(desc);
-      gl.texStorage2D(gl.TEXTURE_2D,1,format,w,h);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-      textures.set(desc.name,{texture,w,h,kind,format});
+    function allocate(){
+      for(const desc of [...frame.textures,{name:'surface',scale:1,format:'Rgba8Unorm'}]) {
+        const format=attachmentFormat(gl,desc.format);
+        const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v),targets);
+        gl.bindTexture(gl.TEXTURE_2D,texture);
+        const {w,h,kind}=extent(desc);
+        gl.texStorage2D(gl.TEXTURE_2D,1,format,w,h);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        textures.set(desc.name,{texture,w,h,kind,format});
+      }
     }
+    allocate();
     const storage=new Set(frame.passes.flatMap(p=>p.bindings.filter(b=>b.resource==='ReadOnlyStorage').map(b=>b.source)));
     const elements=new Map(),packets=new Set();
     for(const {draw} of frame.passes)if(draw.index16!=null){
@@ -165,21 +171,21 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       gl.bindBuffer(gl.UNIFORM_BUFFER,buffer);gl.bufferData(gl.UNIFORM_BUFFER,data,gl.DYNAMIC_DRAW);
       buffers.set(name,buffer);
     }
-    const depthBuffers=new Map();
-    function framebuffer(targets,depth='Disabled') {
-      const fb=own(()=>gl.createFramebuffer(),v=>gl.deleteFramebuffer(v));
+    let depthBuffers=new Map();
+    function framebuffer(names,depth='Disabled') {
+      const fb=own(()=>gl.createFramebuffer(),v=>gl.deleteFramebuffer(v),targets);
       gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
-      const attachments=targets.map((target,i)=>{
+      const attachments=names.map((target,i)=>{
         const attachment=gl.COLOR_ATTACHMENT0+i;
         gl.framebufferTexture2D(gl.FRAMEBUFFER,attachment,gl.TEXTURE_2D,textures.get(target).texture,0);
         return attachment;
       });
       if(depth!=='Disabled'){
-        const {w,h,kind}=textures.get(targets[0]);
+        const {w,h,kind}=textures.get(names[0]);
         const key=[w,h,kind].join(':');
         let depthBuffer=depthBuffers.get(key);
         if(!depthBuffer){
-          depthBuffer=own(()=>gl.createRenderbuffer(),v=>gl.deleteRenderbuffer(v));
+          depthBuffer=own(()=>gl.createRenderbuffer(),v=>gl.deleteRenderbuffer(v),targets);
           gl.bindRenderbuffer(gl.RENDERBUFFER,depthBuffer);
           gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,w,h);
           depthBuffers.set(key,depthBuffer);
@@ -191,11 +197,11 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
       if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('Unsupported WebGL2 framebuffer');
       return fb;
     }
-    const surface=framebuffer(['surface']);
+    let surface=framebuffer(['surface']);
     let composite;
     function combine(regions,last){
       if(!composite){
-        const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v));
+        const texture=own(()=>gl.createTexture(),v=>gl.deleteTexture(v),targets);
         gl.bindTexture(gl.TEXTURE_2D,texture);
         gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,width,height);
         const key=Symbol('composite');
@@ -212,6 +218,12 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,surface);
         gl.blitFramebuffer(0,0,width,height,0,0,width,height,gl.COLOR_BUFFER_BIT,gl.NEAREST);
       }
+    }
+    function destination(p,depth){
+      const fb=framebuffer(p.attachments.map(a=>a.target),depth);
+      const target=textures.get(p.attachments[0].target);
+      const v=p.viewport;
+      return {fb,viewport:v?[v.x*width,v.y*height,v.width*width,v.height*height]:[0,0,target.w,target.h]};
     }
     const passes=frame.passes.map(p=>{
       const program=own(()=>gl.createProgram(),v=>gl.deleteProgram(v));
@@ -233,7 +245,7 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
           const local=unit++, texture=textures.get(binding.source)?.texture;
           if(!texture) throw new Error('Unknown WebGL2 texture');
           gl.uniform1i(location,local);
-          resources.push(()=>{gl.activeTexture(gl.TEXTURE0+local);gl.bindTexture(gl.TEXTURE_2D,texture);});
+          resources.push(()=>{gl.activeTexture(gl.TEXTURE0+local);gl.bindTexture(gl.TEXTURE_2D,textures.get(binding.source).texture);});
         } else {
           const index=gl.getUniformBlockIndex(program,item.name);
           if(index===gl.INVALID_INDEX) continue;
@@ -245,15 +257,37 @@ export function createGLFrame(gl,width,height,words,budgets={}) {
         }
       }
       const depth=p.depth??'Disabled';
-      const fb=framebuffer(p.attachments.map(a=>a.target),depth);
-      const target=textures.get(p.attachments[0].target);
-      const v=p.viewport;
-      return {p,program,resources,fb,depth,base,viewport:v?[v.x*width,v.y*height,v.width*width,v.height*height]:[0,0,target.w,target.h]};
+      return {p,program,resources,depth,base,...destination(p,depth)};
     });
     gl.disable(gl.DITHER);gl.disable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
     gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.blendEquation(gl.FUNC_ADD);
     check();
     return {close,
+      resize(size){
+        check();
+        // Programs and packed word textures can dwarf the frame. Replace
+        // just the attachments, retaining the old set on allocation failure.
+        const old={width,height,textures,targets,depthBuffers};
+        ({width,height}=size);
+        textures=new Map(textures);targets=[];depthBuffers=new Map();
+        try{
+          const side=Math.min(limit,gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+          if(width>side||height>side||frame.textures.some(t=>{
+            const {w,h}=extent(t);return w>side||h>side;
+          }))throw new RangeError('WebGL2 render target limit');
+          allocate();
+          const next=framebuffer(['surface']);
+          const outputs=passes.map(({p,depth})=>destination(p,depth));
+          check();
+          surface=next;composite=null;
+          passes.forEach((pass,i)=>Object.assign(pass,outputs[i]));
+        }catch(e){
+          release(targets);
+          ({width,height,textures,targets,depthBuffers}=old);
+          throw e;
+        }
+        release(old.targets);
+      },
       async flush(){gl.finish();check();},
       upload(name,data) {
         if(packets.has(name)&&words[name]!==data)words[name].set(data);

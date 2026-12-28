@@ -155,8 +155,10 @@ export function createTimer(device,send,clock=()=>performance.now(),page=documen
       const current=row,begin=clock();
       current[6]=micros(begin-start);
       measure('begin',current[2]);
-      try{await device.flush(true);}
+      let submitted;
+      try{submitted=await device.flush(true);}
       finally{measure('end');}
+      if(submitted===false)return false;
       if(row===current&&device.available){
         current[7]=micros(clock()-begin);
         draw.data=current;
