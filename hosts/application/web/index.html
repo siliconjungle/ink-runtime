@@ -14,6 +14,7 @@
 <canvas id="surface" tabindex="0" aria-label="Ink application" aria-busy="true"></canvas>
 <output id="loading" role="status"><span>Loading</span><span id="stage">…</span></output>
 <output id="error" role="alert"></output>
+<button id="redraw" hidden style="position:fixed;top:1rem">Retry display</button>
 <script type="module">
 const surface=document.getElementById('surface');
 const loading=document.getElementById('loading');
@@ -33,6 +34,20 @@ function report(error){
   surface.setAttribute('aria-busy','false');
   errorOutput.textContent=error.message??String(error);
 }
+function onStall(redraw){
+  const button=document.getElementById('redraw');
+  button.hidden=false;
+  button.focus();
+  button.onclick=async()=>{
+    button.hidden=true;
+    button.onclick=null;
+    try{
+      await redraw();
+      errorOutput.textContent='';
+      surface.focus({preventScroll:true});
+    }catch(error){report(error);}
+  };
+}
 try{
   const [{default:manifest},{createApplication}]=await Promise.all([
     import('./manifest.mjs'),import('./application.mjs')
@@ -41,7 +56,7 @@ try{
   surface.style.aspectRatio=manifest.size.width+'/'+manifest.size.height;
   const api=new URL(location).searchParams.get('api')??'auto';
   const presentationTimeoutMs=Number(surface.getAttribute('data-ink-presentation-timeout-ms')??0);
-  await createApplication(surface,{api,presentationTimeoutMs,onStartup,onFault:issue=>{
+  await createApplication(surface,{api,presentationTimeoutMs,onStartup,onStall,onFault:issue=>{
     if(['Step','Present','Device'].includes(issue.operation))report(issue);
   }});
 }catch(error){report(error);}

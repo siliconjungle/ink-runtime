@@ -58,7 +58,8 @@ test('startup waits for presentation, reports failure and finishes exactly once'
     platform:'export const AudioHost='+closed+', BrowserStorage='+closed+', connectInput=()=>({close(){}});',
     device:`export async function createDevice(canvas,assets,{onBuffersReady}){
       onBuffersReady();
-      return {flush:show=>show?canvas.submit():undefined,close(){}};
+      return {flush:show=>show?canvas.submit():undefined,close(){},
+        get stalled(){return canvas.stalled;},redraw(){canvas.stalled=false;return canvas.submit();}};
     }`,
     'model-host':`export const replay=()=>{};
       export async function createModel({present,onFault}){
@@ -88,6 +89,25 @@ test('startup waits for presentation, reports failure and finishes exactly once'
   canvas.submit=()=>{};
   await app.step(true);
   await app.close();
+  const phases=[];
+  let redraw,draws=0;
+  canvas.stalled=true;
+  canvas.submit=async()=>{draws++;throw Error('GPU submission timed out');};
+  const stalled=await createApplication(canvas,{...options,presentationTimeoutMs:100,
+    onStartup:x=>phases.push(x),onStall:retry=>{redraw=retry;}});
+  await stalled.step(true);
+  assert.equal(errors.at(-1).operation,'Present');
+  await assert.rejects(stalled.step(true),/suspended/);
+  assert.equal(draws,1);
+  assert.deepEqual(phases,['assets','graphics','model']);
+  canvas.submit=async()=>{draws++;return true;};
+  await redraw();
+  assert.deepEqual(phases,['assets','graphics','model','ready']);
+  await assert.rejects(redraw(),/retry unavailable/);
+  assert.equal(draws,2);
+  await stalled.step(true);
+  assert.equal(draws,3);
+  await stalled.close();
   const offline=await createApplication(canvas,{...options,live:false});
   await offline.step(true);
   await offline.close();

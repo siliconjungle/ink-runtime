@@ -143,7 +143,7 @@ export async function createApplication(canvas,options={}) {
   const queue=[];
   const start=performance.now();
   let input,device,model,raf,previous=null,running=false,closed=false,busy=null,overflow=false;
-  let timer,focus,cancelFile;
+  let timer,focus,cancelFile,suspended=false;
   function emit(type,value) {
     if(closed)return;
     if(queue.length>=4096){overflow=true;return;}
@@ -153,6 +153,18 @@ export async function createApplication(canvas,options={}) {
     const detail={operation,message:String(message).slice(0,2048)};
     emit('Fault',detail);
     options.onFault?.(detail);
+    if((operation==='Present'||operation==='Device')&&options.presentationTimeoutMs&&!closed){
+      const restart=running;
+      pause();
+      suspended=true;
+      if(operation==='Present'&&device?.stalled)options.onStall?.(async()=>{
+        if(closed||!device.stalled)throw new Error('Presentation retry unavailable');
+        if(!await device.redraw()||closed)throw new Error('Could not restore display');
+        ready();
+        suspended=false;
+        if(restart)resume();
+      });
+    }
   }
   const audio=options.audio??new AudioHost(assets,emit);
   // An application can ask for optional timing using a committed typed
@@ -227,6 +239,7 @@ export async function createApplication(canvas,options={}) {
   function pause(){running=false;cancelAnimationFrame(raf);previous=null;timer?.boundary();}
   async function advance(packet,retry=false) {
     if(closed||model.closed)throw new Error('Application has quit');
+    if(suspended)throw new Error('Presentation suspended');
     if(busy)throw new Error('Application frame in progress');
     busy=retry?model.retry():model.step(packet);
     try{
@@ -269,15 +282,18 @@ export async function createApplication(canvas,options={}) {
       schedule();
     }catch(e){pause();fault('Step',e.message??e);}
   }
-  function resume(){if(!running && !closed && !model.closed){running=true;schedule();}}
+  function resume(){if(!suspended&&!running && !closed && !model.closed){running=true;schedule();}}
+  function ready(){
+    const notify=startup;
+    startup=undefined;
+    notify?.('ready');
+  }
   function present(){
     const submitted=timer?timer.present():device.flush(true);
     if(!startup)return submitted;
     return Promise.resolve(submitted).then(drawn=>{
       if(drawn===false||closed)return;
-      const notify=startup;
-      startup=undefined;
-      notify?.('ready');
+      ready();
     });
   }
   async function close(){
@@ -316,7 +332,10 @@ export async function createApplication(canvas,options={}) {
     startup?.('model');
     model=await createModel({snapshot:options.snapshot,execute,onEvent,onFault:fault,
       present,read:options.read});
-    if(options.live!==false)input=connectInput(canvas,emit,audio,fault);
+    if(options.live!==false)input=connectInput(canvas,(type,value)=>{
+      // Keep releases and focus changes so controls cannot stick on resume.
+      if(!suspended||type==='Focus'||type==='Visible'||type==='Close'||value?.down===false)emit(type,value);
+    },audio,fault);
     if(options.autostart!==false && options.live!==false)resume();
   }catch(e){await close();throw e;}
   return Object.freeze({

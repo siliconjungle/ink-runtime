@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,writeFile,copyFile} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile,copyFile,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -345,4 +345,54 @@ test('accepted physical sizes apply on presentation and split odd widths without
   renderer.requestResolution({width:8,height:4});
   await renderer.flush(true);
   assert.deepEqual([...screen],Array(32).fill(10));
+});
+
+test('auto negotiation falls back only before ownership, disposes late devices and preserves content errors',async t=>{
+  const {root}=await fixture(t);
+  await writeFile(join(root,'gl.mjs'),'export function createGLFrame(){return {close(){}}}');
+  const contexts=[];
+  const canvas={addEventListener(){},getContext(api){contexts.push(api);return {isContextLost:()=>false};}};
+  const open=async (id,allowed='both',api='auto')=>{
+    await writeFile(join(root,id+'-manifest.mjs'),
+      'export default {render_size:{width:8,height:4},web_graphics:"'+allowed+'",frame:{passes:[]}};');
+    const source=await readFile(join(root,'device.mjs'),'utf8');
+    await writeFile(join(root,id+'.mjs'),source.replace('./manifest.mjs','./'+id+'-manifest.mjs'));
+    const {createDevice}=await import(pathToFileURL(join(root,id+'.mjs')));
+    return createDevice(canvas,{source:new Uint32Array(4)},{api,presentationTimeoutMs:30});
+  };
+  navigator.gpu.requestAdapter=()=>({requestDevice:()=>Promise.reject(new DOMException('refused','OperationError'))});
+  await assert.rejects(open('forced','both','webgpu'),/refused/);
+  await assert.rejects(open('single','webgpu'),/refused/);
+  assert.deepEqual(contexts,[]);
+  const gl=await open('combined');
+  assert.equal(gl.api,'webgl2');
+  gl.close();
+  let finish,disposed=0;
+  navigator.gpu.requestAdapter=()=>({requestDevice:()=>new Promise(resolve=>{finish=resolve;})});
+  const fallback=await open('pending');
+  finish({destroy(){disposed++;}});
+  await Promise.resolve();
+  assert.equal(disposed,1);
+  fallback.close();
+  navigator.gpu.requestAdapter=()=>({requestDevice(){throw new TypeError('bad descriptor');}});
+  await assert.rejects(open('bad'),/bad descriptor/);
+  assert.deepEqual(contexts,['webgl2','webgl2']);
+});
+
+test('a user redraw after two stalls retains the split scene and consumes the retry once',async t=>{
+  const {renderer,screen,upload,acquired}=await fixture(t,undefined,{presentationTimeoutMs:25});
+  const queue=renderer.hardware.queue;
+  queue.onSubmittedWorkDone=()=>new Promise(()=>{});
+  upload([2,5]);
+  renderer.subview([{x:4,y:0,width:4,height:4}]);
+  upload([6]);
+  await assert.rejects(renderer.flush(true),/timed out/);
+  assert.equal(renderer.stalled,true);
+  await assert.rejects(renderer.flush(true),/suspended/);
+  assert.equal(acquired(),2);
+  queue.onSubmittedWorkDone=async()=>{};
+  assert.equal(await renderer.redraw(),true);
+  assert.deepEqual([...screen.slice(0,8)],[7,7,7,7,11,11,11,11]);
+  await assert.rejects(renderer.redraw(),/No stalled/);
+  assert.equal(renderer.stalled,false);
 });

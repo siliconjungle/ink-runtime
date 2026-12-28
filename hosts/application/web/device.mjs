@@ -31,11 +31,47 @@ export function checkedRegions(regions) {
 
 
 class Interrupted extends Error {}
-async function gpuFrame(canvas,words,adapter,notify,wordsInFlight,timeout,onFault,{width,height}) {
-  let extent={width,height,depthOrArrayLayers:1};
+// Device negotiation has no canvas ownership. A late device must not
+// survive a timeout, even when the host has already selected WebGL.
+async function negotiate(pending,timeout,dispose){
+  if(!timeout)return pending;
+  let timer,expired=false;
+  try{
+    return await Promise.race([
+      Promise.resolve(pending).then(value=>{if(expired)dispose?.(value);return value;}),
+      new Promise((_,reject)=>{timer=setTimeout(()=>{
+        expired=true;reject(new PresentationTimeout('WebGPU negotiation timed out'));
+      },timeout);}),
+    ]);
+  }finally{clearTimeout(timer);}
+}
+async function requestGPU(size,timeout,allowGL){
+  let adapter;
+  try{adapter=await negotiate(navigator.gpu?.requestAdapter(),timeout);}
+  catch(error){if(allowGL)return null;throw error;}
+  if(!adapter){
+    if(allowGL)return null;
+    throw new Error('No WebGPU adapter');
+  }
+  let request;
+  try{request=render.renderDeviceOptions?.(adapter.limits,size.width,size.height)??{};}
+  catch(error){
+    // Only the emitted renderer's two capability diagnostics qualify.
+    if(allowGL&&(error.message==='Render frame textures exceed device limits'||
+       /^Render pass .+ (vertex|fragment) requires [0-9]+ storage buffers, maxStorageBuffersPerShaderStage is [0-9]+$/.test(error.message)))return null;
+    throw error;
+  }
   const format=navigator.gpu.getPreferredCanvasFormat();
-  const request=render.renderDeviceOptions?.(adapter.limits,width,height)??{};
-  const device=await adapter.requestDevice(request);
+  try{
+    const device=await negotiate(adapter.requestDevice(request),timeout,late=>late.destroy());
+    return {device,format};
+  }catch(error){
+    if(allowGL&&(error instanceof PresentationTimeout||error.name==='OperationError'||error.name==='NotSupportedError'))return null;
+    throw error;
+  }
+}
+async function gpuFrame(canvas,words,{device,format},notify,wordsInFlight,timeout,onFault,{width,height}) {
+  let extent={width,height,depthOrArrayLayers:1};
   const allocations=[];
   const stop=new AbortController();
   const watch={signal:stop.signal,timeout};
@@ -226,13 +262,11 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
   let resolution=manifest.render_size,requested=null;
   canvas.width=width;canvas.height=height;
   let closed=false, lost=false, submitting=false, active, recovering, context, generation=0;
-  const auto=api==='auto';
-  let adapter;
-  if(api!=='webgl2' && allowed!=='webgl2') {
-    try{adapter=await navigator.gpu?.requestAdapter();}catch(e){if(!auto||allowed==='webgpu')throw e;}
-  }
-  if(!adapter&&(api==='webgpu'||allowed==='webgpu'))throw new Error('No WebGPU adapter');
-  api=adapter?'webgpu':'webgl2';
+  if(!['both','webgpu','webgl2'].includes(allowed))throw new Error('Invalid graphics bundle');
+  let initial=api==='webgl2'||allowed==='webgl2'?null:
+    await requestGPU(resolution,presentationTimeoutMs,api==='auto'&&allowed==='both');
+  api=initial?'webgpu':'webgl2';
+  let stalled=null;
 
   // A combined bundle can carry hundreds of translated stages. Keep the
   // GLSL module graph out of WebGPU startup and reuse it on GL recovery.
@@ -257,10 +291,9 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     const onLoss=message=>{if(token===generation)invalidate(message,true);};
     let ready;
     if(api==='webgpu'){
-      const selected=adapter??await navigator.gpu?.requestAdapter();
-      if(!selected)throw new Error('WebGPU adapter unavailable during recovery');
-      adapter=null;
-      if(closed||generation!==token)throw new Error('Stale graphics initialization');
+      const selected=initial??await requestGPU(resolution,presentationTimeoutMs,false);
+      initial=null;
+      if(closed||generation!==token){selected.device.destroy();throw new Error('Stale graphics initialization');}
       ready=await gpuFrame(canvas,words,selected,onLoss,wordsInFlight,presentationTimeoutMs,onFault,resolution);
     }else{
       if(context.isContextLost())throw new Error('WebGL2 context is still lost');
@@ -278,7 +311,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     return recovering;
   }
   function close(){
-    closed=true;generation++;
+    closed=true;generation++;stalled=null;
     abort.abort();active?.close();active=null;
     views.length=0;viewWords=0;
     for(const name of Object.keys(words))delete words[name];
@@ -325,6 +358,20 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     get available(){return !closed&&!lost;},
     get hardware(){return active?.device??context;},
     recover,close,
+    get stalled(){return stalled!==null;},
+    async redraw(){
+      if(!stalled||closed)throw new Error('No stalled presentation');
+      const {layers}=stalled;
+      stalled=null;
+      submitting=true;
+      try{
+        await recover();
+        return await submit(active,layers,true);
+      }catch(error){
+        if(error instanceof PresentationTimeout)invalidate(error.message,false);
+        throw error;
+      }finally{submitting=false;}
+    },
     get resolution(){return {...resolution};},
     requestResolution(value){
       const w=dimension(value.width),h=dimension(value.height);
@@ -355,6 +402,7 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
     },
     async flush(present=false) {
       if(closed)throw new Error('Closed renderer');
+      if(stalled)throw new Error('Presentation suspended');
       const resizing=active;
       if(present&&resizing&&requested){
         const size=requested;
@@ -400,11 +448,16 @@ export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFa
         if(closed||!(error instanceof Interrupted||error instanceof PresentationTimeout))throw error;
         if(target===active)invalidate(error.message,false);
         if(base)for(const [name,data] of base)writePrefix(name,words[name],data);
-        await recover();
         // Only the GPU work repeats. Never retry the committed model step,
         // input, storage writes, audio, or application events.
-        try{return await submit(active,layers,present);}
+        try{await recover();return await submit(active,layers,present);}
         catch(retry){
+          // Keep the original background and ordered split views for a
+          // single user-requested redraw. A validation error is final.
+          if(!closed&&present&&(retry instanceof PresentationTimeout||retry instanceof Interrupted)){
+            if(base)for(const [name,data] of base)writePrefix(name,words[name],data);
+            stalled={layers};
+          }
           if(retry instanceof PresentationTimeout)invalidate(retry.message,false);
           throw retry;
         }
