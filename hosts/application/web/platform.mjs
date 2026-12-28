@@ -196,6 +196,10 @@ export class AudioHost {
 
 export function connectInput(canvas,emit,audio,fault) {
   const abort=new AbortController(),pads=new Map(),signal=abort.signal;
+  // Let a focused application reserve plain function keys without
+  // stealing tab navigation or the browser's modified shortcuts.
+  const functionKeys=new Set((canvas.dataset?.inkFunctionKeys??'').split(/\s+/)
+    .filter(code=>/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)));
   const listen=(object,name,callback,options={})=>object.addEventListener(name,callback,{signal,...options});
   const position=e=>{
     const b=canvas.getBoundingClientRect();return {x:e.clientX-b.left,y:e.clientY-b.top};
@@ -225,6 +229,7 @@ export function connectInput(canvas,emit,audio,fault) {
     emit('Key',{code:e.code,down:true,repeat:e.repeat});
     if(!e.isComposing&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&[...e.key].length===1)emit('Text',e.key);
     if(!e.ctrlKey&&!e.metaKey&&['Space','ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(e.code)) e.preventDefault();
+    if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey&&!e.isComposing&&functionKeys.has(e.code))e.preventDefault();
   });
   listen(canvas,'compositionend',e=>{if(e.data)emit('Text',e.data);});
   listen(canvas,'keyup',e=>emit('Key',{code:e.code,down:false,repeat:false}));

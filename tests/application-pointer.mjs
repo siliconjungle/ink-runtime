@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-test('taps supply the button position and locked clicks preserve relative motion', async t => {
+test('canvas input preserves pointer edges and reserves only opted-in plain function keys', async t => {
   // The compiler supplies a per-application manifest beside the host modules.
   const dir=await mkdtemp(join(tmpdir(), 'ink-web-tap-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -50,4 +50,22 @@ test('taps supply the button position and locked clicks preserve relative motion
   host.close();
   fire('pointerdown',30,45.5);
   assert.deepEqual(received,[]);
+  const key=(code,modifiers={})=>canvas.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),
+    {key:code,code,repeat:false,...modifiers}));
+  const connect=()=>connectInput(canvas,(...event)=>received.push(event),{async resume(){}},assert.fail);
+  const defaults=connect();
+  assert.ok(key('F5'),'plain applications keep browser defaults');
+  assert.ok(!key('ArrowUp'),'existing movement keys still suppress scroll');
+  defaults.close();
+  canvas.dataset={inkFunctionKeys:' F5  F6 F9 Tab '};
+  const game=connect();
+  received.length=0;
+  assert.equal(key('F5'),false,'the focused game consumes its checkpoint key');
+  assert.deepEqual(received.splice(0),[['Key',{code:'F5',down:true,repeat:false}]]);
+  for(const code of ['F6','F9'])assert.equal(key(code),false);
+  for(const code of ['F4','F10','Tab'])assert.equal(key(code),true,'unbound browser key '+code);
+  for(const mod of ['ctrlKey','metaKey','altKey','shiftKey','isComposing'])
+    assert.equal(key('F5',{[mod]:true}),true,mod+' shortcut stays with the browser');
+  game.close();
+  assert.ok(key('F5'),'released host no longer consumes keys');
 });

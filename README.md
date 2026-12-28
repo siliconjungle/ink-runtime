@@ -465,6 +465,12 @@ submits silence and tests a reopen after an injected error.
 `--check-controller-motion MS` also requires a full button and stick cycle.
 `--check-controller-fixture MS` verifies all 52 ordered transitions in the
 [Linux virtual gamepad exercise](https://github.com/siliconjungle/ink-lang/blob/main/docs/application-targets.md#virtual-controller-exercise).
+On the web, set `data-ink-function-keys="F5 F6 F9"` on the application
+canvas before connecting input to reserve those keys while it has focus.
+The host still sends key events to Ink. It prevents the browser's default
+action only for the listed plain function keys (F1 through F24). Modified
+shortcuts, composition and tab navigation retain their browser behavior.
+
 Browser and desktop agree on four stick axes and 17 button indices. The
 native adapter preserves virtual D-pad events on devices without button
 codes. On Linux, a generic dual-stick controller with paired Z axes and
