@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 mod physical_identity;
 mod data_images;
-pub use data_images::emit_javascript_data_images;
+pub use data_images::{emit_javascript_data_images, emit_javascript_data_images_with_metadata};
 mod value_links;
 pub use value_links::emit_javascript_libraries;
 /// Explicit offline region profiling; contains no plan selection or live probes.
@@ -136,8 +136,11 @@ fn assemble_entry(
     let cpu = if let Some(entry)=entry {
         ink_lowering_rust::packed::lower_entry(checked, true, entry)?
     } else { ink_lowering_rust::packed::lower(checked, compute)? };
-    let javascript = ink_lowering_js::lower(checked)?;
-    emitted.manifest["javascript"] = javascript.manifest.clone();
+    let javascript = ink_lowering_js::lower_with_metadata(
+        checked,
+        ink_lowering_js::MetadataEncoding::Parsed,
+    )?;
+    emitted.manifest["javascript"] = javascript.manifest;
     emitted.manifest["javascript_sha256"] = json!(format!(
         "{:x}",
         Sha256::digest(javascript.javascript.as_bytes())

@@ -152,7 +152,13 @@ export class StatefulModule {
   }
   call(name,...args) {
     if(this.trapped)throw new AbiError('Wasm instance trapped; restore a checkpoint in a fresh instance');
-    try{return this.exports[name](...args);}catch(error){if(error instanceof WebAssembly.RuntimeError)this.trapped=true;throw error;}
+    try{return this.exports[name](...args);}catch(error){
+      // An exhausted engine call stack can escape Wasm as a RangeError.
+      // Re-entering a suspended borrow to release the input would trap again
+      // and replace the original error. Validation before call() is recoverable.
+      if(error instanceof WebAssembly.RuntimeError||error instanceof RangeError)this.trapped=true;
+      throw error;
+    }
   }
   release(handle) {if(!this.trapped && this.call('lang_buffer_free',handle)!==1)throw this.error();}
   error() {

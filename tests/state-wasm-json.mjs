@@ -57,4 +57,16 @@ set(new Uint8Array([0xff]));assert.throws(()=>host.response(1),TypeError);assert
 set(new Uint8Array([1,2,3]));const snapshot=host.take(1);
 assert.deepEqual(snapshot,new Uint8Array([1,2,3]));assert.equal(releases,4);
 assert.deepEqual(new Uint8Array(memory.buffer,64,3),new Uint8Array(3));
+// A stack failure crossing an export invalidates the instance. The host
+// must not call back into a borrowed Wasm buffer from its finally block.
+for(const failure of [new RangeError('stack'),new WebAssembly.RuntimeError('trap')]){
+  let freed=false;
+  const module=new StatefulModule({exports:{...exports,lang_buffer_alloc:()=>1,
+    lang_restore:()=>{throw failure;},lang_buffer_free:()=>{freed=true;throw Error('re-entered');}}});
+  assert.throws(()=>module.restore([]),RangeError);
+  assert.equal(module.trapped,false);
+  assert.throws(()=>module.restore(new Uint8Array([1])),e=>e===failure);
+  assert.equal(freed,false);
+  assert.throws(()=>module.create(),/fresh instance/);
+}
 console.log('exact JSON and decoded response ownership: passed');

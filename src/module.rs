@@ -70,15 +70,18 @@ fn emit_checked(
     let p = module.program();
     fs::create_dir_all(dir.join("native/src")).map_err(|e| e.to_string())?;
     let cpu = dir.join("cpu");
+    // This package imports the module through its ES interface. Keep the
+    // standalone source format independently selectable for text consumers.
+    let encoding = ink_lowering_js::MetadataEncoding::Parsed;
     let js = if let Some(plan) = plan {
         super::emit_rust_project(&state_native::project_planned(plan)?, &cpu)?;
-        ink_lowering_js::lower_planned(plan)?
+        ink_lowering_js::lower_planned_with_metadata(plan, encoding)?
     } else if let Some(selected) = selected {
         super::emit_rust_project(&state_native::project_selected(selected, TableStorage::Ordered)?, &cpu)?;
-        ink_lowering_js::lower_selected(selected)?
+        ink_lowering_js::lower_selected_with_metadata(selected, encoding)?
     } else {
         super::emit_rust_project(&state_native::project_checked(module, TableStorage::Ordered)?, &cpu)?;
-        ink_lowering_js::lower(module)?
+        ink_lowering_js::lower_with_metadata(module, encoding)?
     };
     super::put(dir, "program.mjs", js.javascript)?;
     super::put(dir, "state-wasm.mjs", super::STATE_WASM_HOST)?;
@@ -126,7 +129,8 @@ fn emit_checked(
         };
         functions.push(capability);
     }
-    let mut manifest = json!({"schema":3,"runtime_abi":"ink-module-v1","core_sha256":module.identity()?,"core_semantics":module.semantics(),"functions":functions,"actions":p.actions.iter().map(|a|json!({"name":a.name,"gpu":false,"fallback_reason":"transactional state, domain errors and ordered event publication execute on the host"})).collect::<Vec<_>>(),"javascript":js.manifest,"cpu":"cpu/compiled_state.wasm","trust":"literal source closures, target emission, host adapters, runtimes and toolchains remain trusted; capability is not a proof or profitability claim"});
+    let mut manifest = json!({"schema":3,"runtime_abi":"ink-module-v1","core_sha256":module.identity()?,"core_semantics":module.semantics(),"functions":functions,"actions":p.actions.iter().map(|a|json!({"name":a.name,"gpu":false,"fallback_reason":"transactional state, domain errors and ordered event publication execute on the host"})).collect::<Vec<_>>(),"javascript":null,"cpu":"cpu/compiled_state.wasm","trust":"literal source closures, target emission, host adapters, runtimes and toolchains remain trusted; capability is not a proof or profitability claim"});
+    manifest["javascript"] = js.manifest;
     if let Some(selected) = selected {
         manifest["selection"] =
             serde_json::to_value(selected.evidence()).map_err(|e| e.to_string())?;

@@ -1,12 +1,21 @@
 //! Complete bundle assembly for explicitly checked finite data images.
 use std::{fs, path::Path};
 use ink_core::{core::CheckedModule, data_images::CheckedImages, LangResult};
-use ink_lowering_js::Emission;
+use ink_lowering_js::{Emission, MetadataEncoding};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub fn emit_javascript_data_images(module: &CheckedModule, images: &CheckedImages, output: &Path) -> LangResult<(Emission, Value)> {
-    let bundle = ink_lowering_js::lower_with_data_images(module, images)?;
+    emit_javascript_data_images_with_metadata(module, images, output, MetadataEncoding::Literal)
+}
+
+pub fn emit_javascript_data_images_with_metadata(
+    module: &CheckedModule,
+    images: &CheckedImages,
+    output: &Path,
+    encoding: MetadataEncoding,
+) -> LangResult<(Emission, Value)> {
+    let bundle = ink_lowering_js::lower_data_images_with_metadata(module, images, encoding)?;
     let directory = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let mut files = vec![];
