@@ -110,7 +110,7 @@ impl Desktop {
         if kind == "Stream" {
             return assets::stream(v);
         }
-        let storage = self.storage.as_ref().map_err(Clone::clone)?;
+        let storage = self.storage.as_mut().map_err(|e| e.clone())?;
         let key = text(&v["key"])?;
         if kind == "Store" {
             let values = v["bytes"].as_array().ok_or("expected bytes")?;

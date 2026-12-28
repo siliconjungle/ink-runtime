@@ -13,24 +13,48 @@ function asBytes(values) {
   if(values.length>storageBytes || !values.every(n=>Number.isInteger(n)&&n>=0&&n<=255))throw new Error('Expected up to '+storageBytes+' bytes');
   return new Uint8Array(values);
 }
-function read(db,key) {
+// A stored null or undefined is corruption, not permission to create a key.
+// A cursor distinguishes those records from a genuinely absent key.
+const absent=Symbol('absent');
+function read(db,key,guarded=false) {
   return new Promise((resolve,reject)=>{
     const tx=db.transaction('records','readonly');
-    const req=tx.objectStore('records').get(key);
-    tx.oncomplete=()=>resolve(req.result??null);
+    const store=tx.objectStore('records');
+    const req=guarded?store.openCursor(key):store.get(key);
+    let value;
+    req.onsuccess=()=>{value=guarded?(req.result?req.result.value:absent):req.result??null;};
+    tx.oncomplete=()=>resolve(value);
     tx.onabort=()=>reject(tx.error??new Error('Load aborted'));
   });
 }
+function sameSlot(a,b) {
+  if(a===b)return true;
+  if(a?.hash!==b?.hash)return false;
+  const x=a?.bytes,y=b?.bytes;
+  if(!(x instanceof Uint8Array))return !(y instanceof Uint8Array);
+  if(!(y instanceof Uint8Array)||x.length!==y.length)return false;
+  for(let i=0;i<x.length;i++)if(x[i]!==y[i])return false;
+  return true;
+}
+// Recheck the bytes hashed outside the transaction, including legacy rows
+// without a revision and a possibly damaged head above a recovered save.
+function unchanged(cursor,old) {
+  if(!cursor||old===absent)return !cursor&&old===absent;
+  const row=cursor.value;
+  return row?.revision===old.revision&&sameSlot(row?.current,old.current)&&sameSlot(row?.previous,old.previous);
+}
 // The browser serializes read-write transactions. Check the generation inside
 // that transaction, after hashing outside it so auto-commit cannot split a save.
-function replace(db,key,old,next) {
+function replace(db,key,old,next,guarded=false) {
   return new Promise((resolve,reject)=>{
     const tx=db.transaction('records','readwrite',{durability:'strict'});
     const store=tx.objectStore('records');
-    const request=store.get(key);
+    const request=guarded?store.openCursor(key):store.get(key);
     let replaced=false;
     request.onsuccess=()=>{
-      if((request.result?.revision??null)!==(old?.revision??null))return;
+      const same=guarded ? unchanged(request.result,old)
+        : (request.result?.revision??null)===(old?.revision??null);
+      if(!same)return;
       replaced=true;store.put(next,key);
     };
     tx.oncomplete=()=>resolve(replaced);
@@ -40,7 +64,18 @@ function replace(db,key,old,next) {
 async function valid(record) {
   return record?.bytes instanceof Uint8Array && record.bytes.length<=storageBytes && record.hash===await digest(record.bytes);
 }
+async function observed(row) {
+  if(row===absent)return {stamp:null,slot:null};
+  const revision=row?.revision;
+  if(revision!==undefined&&(typeof revision!=='string'||!revision))return null;
+  const recovered=!(await valid(row?.current));
+  if(recovered&&!await valid(row?.previous))return null;
+  const slot=recovered?row.previous:row.current;
+  return {stamp:JSON.stringify([revision,recovered,slot.hash]),slot,recovered};
+}
 export class BrowserStorage {
+  // Session-local stamps only. Never keep the full save between calls.
+  #observations=new Map((manifest.guarded_storage??[]).map(key=>[key,undefined]));
   #open; #closed=false;
   async database() {
     if(this.#closed)throw new Error('Closed storage');
@@ -55,8 +90,18 @@ export class BrowserStorage {
   }
   async store(key,values) {
     checkKey(key);
+    const guarded=this.#observations.has(key),expected=this.#observations.get(key);
+    if(guarded&&expected===undefined)throw new Error('stale checkpoint');
     const bytes=asBytes(values),current={hash:await digest(bytes),bytes};
     const db=await this.database();
+    if(guarded){
+      const old=await read(db,key,true),base=await observed(old);
+      if(!base||base.stamp!==expected)throw new Error('stale checkpoint');
+      const revision=crypto.randomUUID();
+      if(!await replace(db,key,old,{current,previous:base.slot,revision},true))throw new Error('stale checkpoint');
+      this.#observations.set(key,JSON.stringify([revision,false,current.hash]));
+      return;
+    }
     for(let i=0;i<8;i++){
       const old=await read(db,key);
       const previous=await valid(old?.current)?old.current:await valid(old?.previous)?old.previous:null;
@@ -67,6 +112,18 @@ export class BrowserStorage {
   }
   async load(key,{previous=false}={}) {
     checkKey(key);
+    if(this.#observations.has(key)){
+      this.#observations.set(key,undefined);
+      const record=await read(await this.database(),key,true);
+      const base=await observed(record);
+      if(!base)throw new Error('No valid storage generation');
+      // Explicit history browsing must not authorize overwriting a newer head.
+      if(!previous)this.#observations.set(key,base.stamp);
+      if(record===absent)throw new Error('Storage key not found');
+      if(!previous)return {bytes:base.slot.bytes,recovered:base.recovered};
+      if(await valid(record.previous))return {bytes:record.previous.bytes,recovered:true};
+      throw new Error('No valid storage generation');
+    }
     const record=await read(await this.database(),key);
     if(!previous && await valid(record?.current))return {bytes:record.current.bytes,recovered:false};
     if(await valid(record?.previous))return {bytes:record.previous.bytes,recovered:true};

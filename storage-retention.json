@@ -2,6 +2,18 @@
   "schema": 1,
   "keep": [
     {
+      "path": "hosts/application/native/storage.rs",
+      "reason": "Locked campaign record reads, recovery and guarded replacement."
+    },
+    {
+      "path": "hosts/application/native/desktop.rs",
+      "reason": "Retain per-session storage observations in the desktop application host."
+    },
+    {
+      "path": "hosts/application/web/platform.mjs",
+      "reason": "Browser host with guarded IndexedDB checkpoint updates and recovery."
+    },
+    {
       "path": "src/application.rs",
       "reason": "Bundle the browser application host and optional frame recorder."
     },
