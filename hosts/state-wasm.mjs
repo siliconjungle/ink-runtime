@@ -2,6 +2,25 @@ const __wasmPending=[];
 const __wasmBrowserWorker=typeof WorkerGlobalScope==='function'&&globalThis instanceof WorkerGlobalScope&&new URL(globalThis.location.href).searchParams.get('inkWasmParallelWorker')==='1';
 if(__wasmBrowserWorker)globalThis.onmessage=e=>__wasmPending.push(e.data);
 // Browser/Node host adapter. No Node-specific imports; integers stay exact.
+const byteText=Array.from({length:256},(_,n)=>String(n));
+
+// A full save can contain millions of words. Reuse a small block instead
+// of retaining a separate temporary string reference for each element.
+// Only unsigned 32-bit words have a direct spelling here. In particular
+// -0, wide integers, nested values and non-finite numbers use encode.
+function encodeWordBlocks(values,depth,encode) {
+  const chunks=[],block=new Array(1024),length=values.length;
+  let pos=0;
+  for(let i=0;i<length;i++){
+    const value=values[i];
+    block[pos++]=typeof value==='number' && (value>>>0)===value && !Object.is(value,-0)
+      ? (value<256?byteText[value]:String(value))
+      : encode(value,depth+1);
+    if(pos===block.length){chunks.push(block.join(','));pos=0;}
+  }
+  if(pos){block.length=pos;chunks.push(block.join(','));}
+  return '['+chunks.join(',')+']';
+}
 export function stringifyExactJSON(value) {
   const seen=new Set();
   function encode(value,depth) {
@@ -20,6 +39,9 @@ export function stringifyExactJSON(value) {
     try {
       if(Array.isArray(value)) {
         for(let i=0;i<value.length;i++)if(!Object.hasOwn(value,i))throw new TypeError('Sparse JSON array');
+        if(value.length>=1024 && depth<128 && Object.getPrototypeOf(value)===Array.prototype &&
+           !Object.hasOwn(value,'map') && !Object.hasOwn(value,'constructor'))
+          return encodeWordBlocks(value,depth,encode);
         return '['+value.map(v=>encode(v,depth+1)).join(',')+']';
       }
       if(Object.getPrototypeOf(value)!==Object.prototype && Object.getPrototypeOf(value)!==null) throw new TypeError('Expected a plain JSON object');

@@ -19,8 +19,15 @@ export function inputPacket({sequence,dt,events}) {
       !Number.isFinite(dt) || !Number.isFinite(Math.fround(dt)) || dt < 0 ||
       !Array.isArray(events) || events.length > 4096) throw new RangeError('Invalid application input');
   const packet = [];
+  // Bound the aggregate before expanding bytes into decimal JSON. A packet
+  // with two full zero-filled saves can fit the JSON byte limit.
+  let completionWords = 0;
   for (const {type,value,seconds=0} of events) {
     if (!Number.isFinite(seconds) || seconds < 0) throw new Error('Invalid event timestamp');
+    if (type === 'Completion') {
+      completionWords += value?.result?.Ok?.length ?? 0;
+      if (completionWords > storageBytes) throw new RangeError('Application input limit for completion data');
+    }
     const common = basic.includes(type);
     if (!common && (!extended.includes(type) || type === 'Basic')) throw new Error('Unknown application event ' + type);
     const base = common ? sum(basic,type,value) : null;
@@ -79,7 +86,8 @@ async function open(snapshot,read) {
   const entry=words?'ink_application_words_v1':'ink_application_json_v1';
   function invoke(input){
     const packet=module.encoder.encode(stringifyExactJSON(input));
-    if(packet.length>9*1024*1024)throw new RangeError('Application request exceeds 9 MiB');
+    // Four decimal JSON bytes per stored byte, plus the packet envelope.
+    if(packet.length>4*storageBytes+1024*1024)throw new RangeError('Application request exceeds 17 MiB');
     const id=module.input(packet);
     let bytes;
     try {bytes=module.take(module.call(entry,state.handle,id)>>>0);}

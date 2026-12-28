@@ -1,6 +1,32 @@
 import assert from 'node:assert/strict';
-import {parseExactJSON,StatefulModule} from '../hosts/state-wasm.mjs';
+import {parseExactJSON,StatefulModule,stringifyExactJSON} from '../hosts/state-wasm.mjs';
 
+// Chunk boundaries never change the exact numeric tokens, the validation
+// of non-word elements, or the order in which accessors are evaluated.
+for(const n of [1023,1024,1025,2048,4099]){
+  const array=Array.from({length:n},(_,i)=>(i*1048573)>>>0);
+  array.splice(1014,9,0,-0,255,256,0xffffffff,2**53,12345678901234567890n,1.5,{x:'a,b'});
+  const expected='['+array.map(x=>stringifyExactJSON(x)).join(',')+']';
+  const reads=[];
+  for(const i of [0,1017,n-1]){
+    const value=array[i];
+    Object.defineProperty(array,i,{get(){reads.push(i);return value;}});
+  }
+  assert.equal(stringifyExactJSON(array),expected);
+  assert.deepEqual(reads,[0,1017,n-1]);
+}
+{
+  const invalid=Array(2049).fill(0);
+  delete invalid[1024];
+  assert.throws(()=>stringifyExactJSON(invalid),/Sparse/);
+  for(const bad of [NaN,Infinity,-Infinity,undefined,invalid]) {
+    invalid[1024]=bad;
+    assert.throws(()=>stringifyExactJSON(invalid),/finite|Unsupported|Cyclic/);
+  }
+  let deep=Array(1024).fill(0);
+  for(let i=0;i<128;i++)deep=[deep];
+  assert.throws(()=>stringifyExactJSON(deep),/nesting/);
+}
 assert.deepEqual(parseExactJSON(' {"a":[true,false,null,18446744073709551615,-123456789012345678901234567890,1.25,2e3,-0.0]} '),
   {a:[true,false,null,18446744073709551615n,-123456789012345678901234567890n,1.25,2000,-0]});
 for(const text of ['', 'plain', 'quote"slash\\', '\u0000\n\t', 'é😀', '\ud800'])
