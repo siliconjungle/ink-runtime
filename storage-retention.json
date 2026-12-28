@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "hosts/application/web/index.html",
+      "reason": "Accessible loading and error display for the generated browser player."
+    },
+    {
+      "path": "tests/application-startup.mjs",
+      "reason": "Exercise initial device creation and first presentation, including recovery after failure."
+    },
+    {
       "path": "hosts/application/native/storage.rs",
       "reason": "Locked campaign record reads, recovery and guarded replacement."
     },

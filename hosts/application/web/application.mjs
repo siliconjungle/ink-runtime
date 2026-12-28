@@ -7,6 +7,9 @@ export {createModel,replay} from './model-host.mjs';
 
 export async function createApplication(canvas,options={}) {
   const assets=options.assets??new AssetStore(),storage=options.storage??new BrowserStorage();
+  // A successful model step can still have no picture, or fail to present.
+  // Keep startup UI visible until the first real submission completes.
+  let startup=options.live===false?undefined:options.onStartup;
   const queue=[];
   const start=performance.now();
   let input,device,model,raf,previous=null,running=false,closed=false,busy=null,overflow=false;
@@ -120,6 +123,15 @@ export async function createApplication(canvas,options={}) {
     }catch(e){pause();fault('Step',e.message??e);}
   }
   function resume(){if(!running && !closed && !model.closed){running=true;schedule();}}
+  function present(){
+    const submitted=timer?timer.present():device.flush(true);
+    if(!startup)return submitted;
+    return Promise.resolve(submitted).then(()=>{
+      const notify=startup;
+      startup=undefined;
+      notify?.('ready');
+    });
+  }
   async function close(){
     if(closed)return;
     closed=true;pause();timer?.close();timer=null;input?.close();
@@ -129,7 +141,8 @@ export async function createApplication(canvas,options={}) {
   }
   try{
     if(options.live!==false)document.title=manifest.title;
-    device=await createDevice(canvas,assets,{api:options.api,onDevice:available=>{
+    startup?.('assets');
+    device=await createDevice(canvas,assets,{api:options.api,onBuffersReady:()=>startup?.('graphics'),onDevice:available=>{
       timer?.boundary();emit('Device',available);
     },onFault:fault});
     const accept=options.onEvent??(event=>canvas.dispatchEvent(new CustomEvent('ink-event',{detail:event,cancelable:true})));
@@ -139,8 +152,9 @@ export async function createApplication(canvas,options={}) {
         try{await report(event);}catch(e){fault('FrameReport',e.message??e);}
       }
     };
+    startup?.('model');
     model=await createModel({snapshot:options.snapshot,execute,onEvent,onFault:fault,
-      present:()=>timer?timer.present():device.flush(true),read:options.read});
+      present,read:options.read});
     if(options.live!==false)input=connectInput(canvas,emit,audio,fault);
     if(options.autostart!==false && options.live!==false)resume();
   }catch(e){await close();throw e;}

@@ -123,10 +123,11 @@ function samePrefix(array,values,length) {
   return true;
 }
 
-export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFault=()=>{},budgets={}}={}) {
+export async function createDevice(canvas,store,{api='auto',onDevice=()=>{},onFault=()=>{},onBuffersReady,budgets={}}={}) {
   const allowed=manifest.web_graphics;
   if(!['auto','webgpu','webgl2'].includes(api) || (api!=='auto' && allowed!=='both' && api!==allowed))throw new Error('Graphics API not in application bundle');
   const words=await sourceWords(store);
+  onBuffersReady?.();
   // A command writes a prefix. Retain the longest dirty range when a
   // shorter command follows, plus the entire CPU copy for device recovery.
   const wordsInFlight=new Map();
