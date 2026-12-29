@@ -77,7 +77,7 @@ dependencies = [
 [[package]]
 name = "ink-core"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lang?rev=ea22f2b42c94e175a74c75e1ae9c8ff4b31f7d88#ea22f2b42c94e175a74c75e1ae9c8ff4b31f7d88"
+source = "git+https://github.com/siliconjungle/ink-lang?rev=7a18b1aab22cd7f31b5e34645b57890944cf9aff#7a18b1aab22cd7f31b5e34645b57890944cf9aff"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -89,7 +89,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-gpu"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=b97c1591fae0c32061cccdd468e940db1f7068cd#b97c1591fae0c32061cccdd468e940db1f7068cd"
+source = "git+https://github.com/siliconjungle/ink-lowering-gpu?rev=03c7a6f8a2726cbd0183d065ad404f544b705d47#03c7a6f8a2726cbd0183d065ad404f544b705d47"
 dependencies = [
  "ink-abi",
  "ink-core",
@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-js"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=f388d391044f09a66eef669c088e6640c221aa55#f388d391044f09a66eef669c088e6640c221aa55"
+source = "git+https://github.com/siliconjungle/ink-lowering-js?rev=f4cb05c6911fd934ac7b2660f1ab041064dfa514#f4cb05c6911fd934ac7b2660f1ab041064dfa514"
 dependencies = [
  "ink-abi",
  "ink-core",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-rust"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=26569b106de3c62f2adc962c075b0481db2ea7dc#26569b106de3c62f2adc962c075b0481db2ea7dc"
+source = "git+https://github.com/siliconjungle/ink-lowering-rust?rev=eb4ea938d06580be4ba9e4d174bdf794969b6ef3#eb4ea938d06580be4ba9e4d174bdf794969b6ef3"
 dependencies = [
  "ink-abi",
  "ink-core",
@@ -127,7 +127,7 @@ dependencies = [
 [[package]]
 name = "ink-lowering-wasm"
 version = "0.1.0"
-source = "git+https://github.com/siliconjungle/ink-lowering-wasm?rev=7876428c1ab50c827e16f59f00864baa629a9388#7876428c1ab50c827e16f59f00864baa629a9388"
+source = "git+https://github.com/siliconjungle/ink-lowering-wasm?rev=11ab67471dfcb3bd1117db5ca18ec55069f11dd7#11ab67471dfcb3bd1117db5ca18ec55069f11dd7"
 dependencies = [
  "ink-abi",
  "ink-core",
