@@ -161,8 +161,29 @@ fn key(key: PhysicalKey) -> String {
         _ => "Unidentified".into(),
     }
 }
+#[derive(Default)]
+struct DisplayScale {
+    token: Option<u32>,
+    reported: Option<(u32, u32)>,
+}
+impl DisplayScale {
+    fn update(&mut self, ratio: f64) -> Option<Value> {
+        let token = self.token?;
+        let word = if ratio > 0.0 && ratio <= 64.0 {
+            ((ratio * 65536.0).round() as u32).max(1)
+        } else {
+            65536
+        };
+        if self.reported == Some((token, word)) {
+            return None;
+        }
+        self.reported = Some((token, word));
+        Some(json!({"token":token,"result":{"Ok":[word]}}))
+    }
+}
 pub struct Inputs {
     clock: Instant,
+    scale: DisplayScale,
     pending: VecDeque<Event>,
     overflow: bool,
     locked: bool,
@@ -177,6 +198,7 @@ impl Inputs {
     pub fn new() -> Self {
         let mut inputs = Self {
             clock: Instant::now(),
+            scale: DisplayScale::default(),
             pending: VecDeque::new(),
             overflow: false,
             locked: false,
@@ -288,6 +310,16 @@ impl Inputs {
             );
         }
     }
+    pub fn watch_scale(&mut self, token: u32) {
+        self.scale.token = Some(token);
+    }
+    pub fn display_scale(&mut self, window: &Window) {
+        if self.scale.token.is_some() && self.pending.len() < 4096 {
+            if let Some(value) = self.scale.update(window.scale_factor()) {
+                self.emit("Completion", value);
+            }
+        }
+    }
     pub fn resize(&mut self, window: &Window) {
         let logical = window.inner_size().to_logical::<u32>(window.scale_factor());
         self.emit(
@@ -369,6 +401,19 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_scale_requires_subscription_and_only_reports_changes() {
+        let mut display = DisplayScale::default();
+        assert_eq!(display.update(2.0), None);
+        display.token = Some(87);
+        assert_eq!(display.update(1.25), Some(json!({"token":87,"result":{"Ok":[81920]}})));
+        assert_eq!(display.update(1.25), None);
+        assert_eq!(display.update(2.0), Some(json!({"token":87,"result":{"Ok":[131072]}})));
+        display.token = Some(0);
+        assert_eq!(display.update(2.0), Some(json!({"token":0,"result":{"Ok":[131072]}})));
+        assert_eq!(display.update(f64::NAN), Some(json!({"token":0,"result":{"Ok":[65536]}})));
+        assert_eq!(display.update(-1.0), None);
+    }
     #[test]
     fn hats_survive_focus_and_release_without_retaining_disconnected_devices() {
         let mut hats = Hats::default();

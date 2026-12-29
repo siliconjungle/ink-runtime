@@ -115,6 +115,27 @@ test('opening requires trusted selection and returns only bytes once',async t=>{
   assert.deepEqual(await f.drain(),[]);
 });
 
+test('named import asks for the basename and packs the selected bytes without losing the tail',async t=>{
+  const f=await fixture(t);
+  await f.send({...open(82n),includeName:true});
+  const {prompt,control}=f.dialog();
+  assert.match(prompt.textContent,/share its name/);
+  control.files=[{name:'É.ink',size:5,arrayBuffer:async()=>Uint8Array.of(128,0,127,255,65).buffer}];
+  await control.onchange(click);
+  assert.deepEqual(await f.drain(),[{token:82,result:{Ok:[0x314c4946,6,5,195,137,46,105,110,107,0xff7f0080,65]}}]);
+});
+
+test('unusable names fall back to content alone',async t=>{
+  const f=await fixture(t);
+  for(const name of ['..','../private','C:\\fakepath\\private','two\nlines','É'.repeat(513)]){
+    await f.send({...open(83n),includeName:true});
+    const {control}=f.dialog();
+    control.files=[{name,size:1,arrayBuffer:async()=>Uint8Array.of(42).buffer}];
+    await control.onchange(click);
+    assert.deepEqual(await f.drain(),[{token:83,result:{Ok:[42]}}]);
+  }
+});
+
 test('save completes only after the chosen stream closes',async t=>{
   const f=await fixture(t);
   const actions=[];

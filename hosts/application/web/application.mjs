@@ -67,7 +67,9 @@ function fileRequest(canvas,v,finish) {
   const dialog=document.createElement('dialog'),cancel=document.createElement('button');
   const choose=document.createElement(save?'button':'input');
   const prompt=document.createElement('p');
-  prompt.textContent=save?'Export '+v.name+' ('+bytes.length+' bytes)?':'Open a file (up to 4 MiB)';
+  const includeName=!save&&v.includeName===true;
+  prompt.textContent=save?'Export '+v.name+' ('+bytes.length+' bytes)?':
+    includeName?'Open a file and share its name (up to 4 MiB)':'Open a file (up to 4 MiB)';
   cancel.textContent='Cancel';
   dialog.append(prompt,choose,cancel);
   const close=()=>{
@@ -126,6 +128,20 @@ function fileRequest(canvas,v,finish) {
         if(file.size>max)return done({Err:'File exceeds 4 MiB'});
         const data=new Uint8Array(await file.arrayBuffer());
         if(data.length!==file.size)return done({Err:'Cannot read file'});
+        // Only an explicit request may see the basename. FIL1 cannot
+        // collide with unframed byte replies from an older host.
+        const name=includeName?file.name:'';
+        if(typeof name==='string'&&name.length&&name.length<=1024&&name!=='.'&&name!=='..'&&
+            !/[\x00-\x1f\x7f/\\]/.test(name)){
+          const utf=new TextEncoder().encode(name);
+          if(utf.length<=1024){
+            const words=[0x314c4946,utf.length,data.length,...utf];
+            for(let i=0;i<data.length;i+=4){
+              words.push((data[i]|data[i+1]<<8|data[i+2]<<16|data[i+3]<<24)>>>0);
+            }
+            return done({Ok:words});
+          }
+        }
         done({Ok:Array.from(data)});
       }catch{done({Err:'Cannot read file'});}
     };
@@ -144,6 +160,7 @@ export async function createApplication(canvas,options={}) {
   const start=performance.now();
   let input,device,model,raf,previous=null,running=false,closed=false,busy=null,overflow=false;
   let timer,focus,cancelFile,suspended=false;
+  let scaleToken,reportedScale;
   function emit(type,value) {
     if(closed)return;
     if(queue.length>=4096){overflow=true;return;}
@@ -224,6 +241,16 @@ export async function createApplication(canvas,options={}) {
     }
   }
   function drain(){
+    // Browser zoom and monitor changes do not necessarily resize the canvas.
+    // Only feed a live application that requested physical pixel density.
+    if(scaleToken!==undefined&&queue.length<4096){
+      const ratio=canvas.ownerDocument?.defaultView?.devicePixelRatio??globalThis.devicePixelRatio;
+      const scale=Number.isFinite(ratio)&&ratio>0&&ratio<=64?Math.max(1,Math.round(ratio*65536)):65536;
+      if(scale!==reportedScale){
+        emit('Completion',{token:scaleToken,result:{Ok:[scale]}});
+        reportedScale=scale;
+      }
+    }
     const events=[];
     let bytes=0;
     // Keep a batch below the Wasm input envelope even with large completions.
@@ -316,7 +343,15 @@ export async function createApplication(canvas,options={}) {
     const onEvent=async event=>{
       if(await accept(event)===false)return false;
       if(event.value?.protocol==='ink.resolution.v1'){
-        try{device.requestResolution(event.value);}catch(e){fault('Resolution',e.message??e);}
+        try{
+          device.requestResolution(event.value);
+          const raw=event.value.scaleToken;
+          const token=typeof raw==='bigint'?Number(raw):raw;
+          if(options.live!==false&&Number.isInteger(token)&&token>=0&&token<=0xffffffff&&token!==scaleToken){
+            scaleToken=token;
+            reportedScale=undefined;
+          }
+        }catch(e){fault('Resolution',e.message??e);}
       }
       if(!closed && options.live!==false && event.value?.protocol==='ink.focus.v1' &&
          Array.isArray(event.value.controls)){

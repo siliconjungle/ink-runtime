@@ -23,7 +23,7 @@ use winit::{
 
 // Only the native picker owns a path. Names in requests are suggestions,
 // never arguments to filesystem APIs. Do not include OS paths in errors.
-fn transfer_file(v: &Value) -> Result<Vec<u8>, &'static str> {
+fn transfer_file(v: &Value) -> Result<Vec<u32>, &'static str> {
     let save = match v["operation"].as_str() {
         Some("open") => false,
         Some("save") => true,
@@ -45,11 +45,45 @@ fn transfer_file(v: &Value) -> Result<Vec<u8>, &'static str> {
     }
     let bytes = data.iter().map(|n| n.as_u64().and_then(|x| u8::try_from(x).ok())
         .ok_or("Invalid file byte")).collect::<Result<Vec<_>, _>>()?;
-    pick_file(save, name, &bytes)
+    let include_name = !save && v["includeName"].as_bool() == Some(true);
+    pick_file(save, name, &bytes, include_name)
+}
+
+// FIL1 is outside the byte range of legacy replies. Packing the file into
+// little-endian words keeps a full-size document within the input budget.
+#[cfg(any(test, target_os = "macos"))]
+fn selected_file(data: &[u8], basename: Option<&str>) -> Vec<u32> {
+    let Some(name) = basename.filter(|name| {
+        !name.is_empty() && name.len() <= 1024 && *name != "." && *name != ".."
+            && !name.bytes().any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\'))
+    }) else {
+        return data.iter().copied().map(u32::from).collect();
+    };
+    let mut words = Vec::with_capacity(3 + name.len() + data.len().div_ceil(4));
+    words.extend([0x314c4946, name.len() as u32, data.len() as u32]);
+    words.extend(name.bytes().map(u32::from));
+    for chunk in data.chunks(4) {
+        let mut bytes = [0u8; 4];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        words.push(u32::from_le_bytes(bytes));
+    }
+    words
+}
+
+#[test]
+fn picker_metadata_is_opt_in_and_cannot_include_a_directory() {
+    let data = [128, 0, 127, 255, 65];
+    let raw = [128u32, 0, 127, 255, 65];
+    for name in [None, Some(""), Some("../a"), Some("x\\a"), Some("x\ny"), Some("..")] {
+        assert_eq!(selected_file(&data, name), raw);
+    }
+    assert_eq!(selected_file(&data, Some("É.ink")),
+        [0x314c4946, 6, 5, 195, 137, 46, 105, 110, 107, 0xff7f0080, 65]);
+    assert!(selected_file(&vec![255; crate::storage::MAX], Some("max")).len() <= crate::storage::MAX);
 }
 
 #[cfg(target_os = "macos")]
-fn pick_file(save: bool, name: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn pick_file(save: bool, name: &str, bytes: &[u8], include_name: bool) -> Result<Vec<u32>, &'static str> {
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -67,13 +101,16 @@ fn pick_file(save: bool, name: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static s
     } else {
         r#"on run argv
             try
-                return POSIX path of (choose file with prompt "Open a file (up to 4 MiB)")
+                return POSIX path of (choose file with prompt (item 1 of argv))
             on error number -128
                 return ""
             end try
         end run"#
     };
-    let output = Command::new("/usr/bin/osascript").args(["-e", picker, name])
+    let prompt = if save { name } else if include_name {
+        "Open a file and share its name (up to 4 MiB)"
+    } else { "Open a file (up to 4 MiB)" };
+    let output = Command::new("/usr/bin/osascript").args(["-e", picker, prompt])
         .output().map_err(|_| "File picker unavailable")?;
     if !output.status.success() {
         return Err("File picker unavailable");
@@ -114,11 +151,14 @@ fn pick_file(save: bool, name: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static s
     if data.len() as u64 != metadata.len() {
         return Err("File changed while reading");
     }
-    Ok(data)
+    let basename = if include_name {
+        std::path::Path::new(path).file_name().and_then(|n| n.to_str())
+    } else { None };
+    Ok(selected_file(&data, basename))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pick_file(_: bool, _: &str, _: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn pick_file(_: bool, _: &str, _: &[u8], _: bool) -> Result<Vec<u32>, &'static str> {
     Err("File picker unavailable")
 }
 
@@ -428,6 +468,9 @@ impl Desktop {
                 return Ok(false);
             }
         } else {
+            if let Some(win) = &self.window {
+                self.input.display_scale(win);
+            }
             self.input.packet(self.model.version() as u32, dt)
         };
         let frame = if self.trace.is_some() {
@@ -452,6 +495,11 @@ impl Desktop {
             });
             for event in &frame.events {
                 let v = &event["value"];
+                if v["protocol"] == "ink.resolution.v1" {
+                    if let Ok(token) = id(&v["scaleToken"]) {
+                        self.input.watch_scale(token);
+                    }
+                }
                 if v["protocol"] != "ink.files.v1" {
                     continue;
                 }

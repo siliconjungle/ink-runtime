@@ -8,9 +8,9 @@ import {readFile} from 'node:fs/promises';
 const source=await readFile(new URL('../hosts/application/web/application.mjs',import.meta.url),'utf8');
 const shell=`
   const manifest={title:'Test'};
-  const createDevice=async()=>({close(){}});
-  const connectInput=()=>({close(){}});
-  const createModel=async({onEvent})=>({step:({event})=>onEvent(event),close(){}});
+  const createDevice=async()=>({close(){},requestResolution(){}});
+  const connectInput=()=>({poll(){},close(){}});
+  const createModel=async({onEvent})=>({version:0,step:({event,events})=>event?onEvent(event):{present:true,events},close(){}});
 `;
 const code=shell+source.replace(/^(?:import |export \{).*$/gm,'');
 const {createApplication}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
@@ -42,6 +42,28 @@ async function fixture(t,options={}) {
 }
 
 const volume={seat:0,surface:'Audio',role:'slider',label:'Volume',value:'75%',hint:'',position:1,total:3};
+
+test('display scale follows zoom without a resize and never enters a replay',async t=>{
+  for(const live of [true,false]){
+    const {app,canvas}=await fixture(t,{live,onEvent:()=>true});
+    const set=scaleToken=>app.step({event:{value:{protocol:'ink.resolution.v1',width:740,height:480,scaleToken}}});
+    const density=async()=> (await app.tick()).events.map(({type,value})=>[type,value.token,...value.result.Ok]);
+    canvas.ownerDocument.defaultView={devicePixelRatio:1.25};
+    await set(undefined);
+    assert.deepEqual(await density(),[]);
+    await set(87n);
+    assert.deepEqual(await density(),live?[['Completion',87,81920]]:[]);
+    await set(87);
+    assert.deepEqual(await density(),[]);
+    canvas.ownerDocument.defaultView.devicePixelRatio=2;
+    assert.deepEqual(await density(),live?[['Completion',87,131072]]:[]);
+    await set(0);
+    assert.deepEqual(await density(),live?[['Completion',0,131072]]:[]);
+    canvas.ownerDocument.defaultView.devicePixelRatio=NaN;
+    assert.deepEqual(await density(),live?[['Completion',0,65536]]:[]);
+    await app.close();
+  }
+});
 
 test('accepted focus follows the displayed value, clears and detaches',async t=>{
   let accept=false;

@@ -446,6 +446,23 @@ commit and position. A declined delivery can be retried without a second model
 step. External effects and in-memory pending commands have separate durability
 from the state checkpoint.
 
+An open request on `ink.files.v1` returns the selected file's bytes. Set
+`includeName` to true to ask the user to share the basename as well. For
+safe basenames the success payload begins with the word `0x314c4946` (FIL1),
+then the UTF-8 name length and file length in bytes. Each name byte occupies
+one word. The remaining words each store up to four file bytes, little endian,
+with zero padding on the last word. The 4 MiB file limit still applies. Older
+hosts and unusable names return the original byte sequence. Applications
+never receive a file path or a handle. Save replies are unchanged.
+
+An application can opt into display scale changes by including a `scaleToken`
+of type `u32` in its `ink.resolution.v1` request. Live hosts send a completion
+on that token with one word, the physical pixels per logical pixel multiplied
+by 65,536 and rounded. They report the initial value and changes, including
+moving a window between monitors without a logical resize. The most recent
+token replaces the previous subscription. Resize and pointer coordinates
+remain logical. Replay uses only the recorded input.
+
 The browser and native adapters live in `hosts/application`. They retain buffer
 words for device reconstruction, bound uploads and storage, handle PCM16 WAV
 and expose ordered input including controller events. A WebGPU draw waits for completion after two outstanding frames. An
