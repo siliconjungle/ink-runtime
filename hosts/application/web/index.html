@@ -10,11 +10,12 @@
   canvas{display:block;max-width:100vw;max-height:100dvh;outline:none;touch-action:none}
   #error{position:absolute;bottom:1rem;max-width:36rem;line-height:1.5;white-space:pre-wrap}
   #loading{position:fixed;bottom:1.5rem;text-align:center;pointer-events:none}
+  #recovery{position:fixed;top:1rem;display:flex;gap:.75rem;flex-wrap:wrap;justify-content:center}
 </style>
 <canvas id="surface" tabindex="0" aria-label="Ink application" aria-busy="true"></canvas>
 <output id="loading" role="status"><span>Loading</span><span id="stage">…</span></output>
 <output id="error" role="alert"></output>
-<button id="redraw" hidden style="position:fixed;top:1rem">Retry display</button>
+<div id="recovery"><button id="redraw" hidden>Retry display</button><button id="fallback" hidden></button></div>
 <script type="module">
 const surface=document.getElementById('surface');
 const loading=document.getElementById('loading');
@@ -34,18 +35,45 @@ function report(error){
   surface.setAttribute('aria-busy','false');
   errorOutput.textContent=error.message??String(error);
 }
-function onStall(redraw){
+function onStall(redraw,graphics){
   const button=document.getElementById('redraw');
+  const fallback=document.getElementById('fallback');
+  // Only a dual-backend application with its own cold-start recovery
+  // policy may offer a restart. Never discard a live session silently.
+  const label=surface.getAttribute('data-ink-webgl2-recovery');
+  const url=new URL(location);
+  const available=label&&graphics==='both'&&!url.searchParams.getAll('api').includes('webgl2');
+  function hide(){
+    button.hidden=fallback.hidden=true;
+    button.onclick=fallback.onclick=null;
+  }
+  function offerRestart(){
+    if(!available)return;
+    fallback.textContent=label;
+    fallback.hidden=false;
+    fallback.onclick=function restart(){
+      if(fallback.onclick!==restart)return;
+      hide();
+      url.searchParams.set('api','webgl2');
+      try{location.replace(url.href);}catch(error){report(error);}
+    };
+  }
+  hide();
+  offerRestart();
   button.hidden=false;
   button.focus();
-  button.onclick=async()=>{
-    button.hidden=true;
-    button.onclick=null;
+  button.onclick=async function retry(){
+    if(button.onclick!==retry)return;
+    hide();
     try{
       await redraw();
       errorOutput.textContent='';
       surface.focus({preventScroll:true});
-    }catch(error){report(error);}
+    }catch(error){
+      report(error);
+      offerRestart();
+      if(!fallback.hidden)fallback.focus();
+    }
   };
 }
 try{
@@ -56,7 +84,7 @@ try{
   surface.style.aspectRatio=manifest.size.width+'/'+manifest.size.height;
   const api=new URL(location).searchParams.get('api')??'auto';
   const presentationTimeoutMs=Number(surface.getAttribute('data-ink-presentation-timeout-ms')??0);
-  await createApplication(surface,{api,presentationTimeoutMs,onStartup,onStall,onFault:issue=>{
+  await createApplication(surface,{api,presentationTimeoutMs,onStartup,onStall:retry=>onStall(retry,manifest.web_graphics),onFault:issue=>{
     if(['Step','Present','Device'].includes(issue.operation))report(issue);
   }});
 }catch(error){report(error);}
