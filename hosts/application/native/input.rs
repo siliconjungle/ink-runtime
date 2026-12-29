@@ -5,7 +5,7 @@ pub mod check;
 use gilrs::{Axis, Button, EventType, Gilrs};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
 };
 use winit::{
@@ -127,11 +127,23 @@ fn normalized(pad: gilrs::Gamepad<'_>, hats: Option<&[f32; 4]>) -> Pad {
         buttons,
     }
 }
-fn diff(old: &BTreeMap<u32, Pad>, next: &BTreeMap<u32, Pad>) -> Vec<(&'static str, Value)> {
+fn diff(
+    old: &BTreeMap<u32, Pad>,
+    next: &BTreeMap<u32, Pad>,
+    disconnected: &BTreeSet<u32>,
+) -> Vec<(&'static str, Value)> {
     let mut changes = Vec::new();
     for (id, state) in next {
         let zero = Pad::default();
-        let previous = old.get(id).unwrap_or_else(|| {
+        // gilrs can reuse an index before the next frame. Ink clears its
+        // held controls on removal, so resend even unchanged nonzero levels.
+        let prior = if disconnected.contains(id) && old.contains_key(id) {
+            changes.push(("Controller", json!({"id":id,"connected":false})));
+            None
+        } else {
+            old.get(id)
+        };
+        let previous = prior.unwrap_or_else(|| {
             changes.push(("Controller", json!({"id":id,"connected":true})));
             &zero
         });
@@ -233,6 +245,7 @@ impl Inputs {
         );
     }
     fn poll_pads(&mut self) {
+        let mut disconnected = BTreeSet::new();
         let mut next = BTreeMap::new();
         if let Some(pads) = &mut self.pads {
             for _ in 0..4096 {
@@ -244,7 +257,13 @@ impl Inputs {
                     EventType::ButtonChanged(button, value, _) => {
                         self.hats.record(id, button, value)
                     }
-                    EventType::Connected | EventType::Disconnected => self.hats.remove(id),
+                    EventType::Disconnected => {
+                        self.hats.remove(id);
+                        if self.previous.contains_key(&id) {
+                            disconnected.insert(id);
+                        }
+                    }
+                    EventType::Connected => self.hats.remove(id),
                     _ => {}
                 }
             }
@@ -255,7 +274,7 @@ impl Inputs {
                 }
             }
         }
-        for (kind, value) in diff(&self.previous, &next) {
+        for (kind, value) in diff(&self.previous, &next, &disconnected) {
             self.emit(kind, value);
         }
         self.previous = next;
@@ -444,6 +463,37 @@ mod tests {
         assert_eq!(trigger(Some(1.1)), 1.);
     }
     #[test]
+    fn recycled_index_replays_only_the_new_pad_after_the_boundary() {
+        let mut held = Pad::default();
+        held.axes[0] = -0.5;
+        held.buttons[0] = 1.0;
+        let mut prior = held.clone();
+        prior.buttons[9] = 1.0;
+        let old = BTreeMap::from([(1, held.clone()), (7, prior), (8, Pad::default())]);
+        let next = BTreeMap::from([(1, held.clone()), (7, held)]);
+        let lost = BTreeSet::from([7, 8]);
+        assert_eq!(
+            diff(&old, &next, &lost),
+            vec![
+                ("Controller", json!({"id":7,"connected":false})),
+                ("Controller", json!({"id":7,"connected":true})),
+                ("Axis", json!({"id":7,"index":0,"value":-0.5})),
+                ("PadButton", json!({"id":7,"index":0,"value":1.0})),
+                ("Controller", json!({"id":8,"connected":false})),
+            ]
+        );
+        assert!(diff(&next, &next, &BTreeSet::new()).is_empty());
+        // A neutral replacement still needs a connection boundary.
+        let idle = BTreeMap::from([(7, Pad::default())]);
+        assert_eq!(
+            diff(&idle, &idle, &BTreeSet::from([7])),
+            vec![
+                ("Controller", json!({"id":7,"connected":false})),
+                ("Controller", json!({"id":7,"connected":true})),
+            ]
+        );
+    }
+    #[test]
     fn controller_events_are_ordered_and_suppress_identical_samples() {
         let mut pad = Pad::default();
         pad.axes[2] = -0.25;
@@ -451,15 +501,15 @@ mod tests {
         pad.buttons[7] = 0.5;
         let current = BTreeMap::from([(1, pad)]);
         let empty = BTreeMap::new();
-        let v = diff(&empty, &current);
+        let v = diff(&empty, &current, &BTreeSet::new());
         assert_eq!(
             v.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
             ["Controller", "Axis", "PadButton", "PadButton"]
         );
         assert_eq!(v[3].1, json!({"id":1,"index":7,"value":0.5}));
-        assert_eq!(diff(&current, &current).len(), 0);
+        assert_eq!(diff(&current, &current, &BTreeSet::new()).len(), 0);
         assert_eq!(
-            diff(&current, &empty),
+            diff(&current, &empty, &BTreeSet::new()),
             vec![("Controller", json!({"id":1,"connected":false}))]
         );
     }
