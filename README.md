@@ -100,6 +100,14 @@ shared. This changes setup representation, not backend selection or arithmetic.
 
 Run host checks with `node --test tests/*.mjs`. The distribution browser harness exercises emitted code, real WebGPU and real workers.
 
+Dual-backend browser apps that restore saved state at startup can set
+`data-ink-webgl2-recovery` on the canvas to a nonempty restart button label.
+With a presentation timeout configured, a persistent WebGPU stall then
+offers both a redraw of the committed frame and a user-initiated restart
+with `api=webgl2`. Restarting discards unsaved changes. The host leaves the
+rest of the URL intact and never restarts automatically. The WebGL page
+does not offer a second restart.
+
 Explicit packed CPU calls bind the function directly and marshal its arguments
 without building a pipeline or profiling key. Pipeline reference detection
 checks reference properties before inspecting object keys, so typed arrays are

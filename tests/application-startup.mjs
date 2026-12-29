@@ -42,6 +42,65 @@ test('the distributed page shows work before the model loads and surfaces import
   assert.equal(nodes.loading.hidden,true);
 });
 
+test('a stalled page can redraw once or explicitly restart in WebGL with its original URL',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'ink-stall-page-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const html=await readFile(new URL('../hosts/application/web/index.html',import.meta.url),'utf8');
+  const code=html.split('<script type="module">')[1].split('</script>')[0];
+  assert.match(html,/id="fallback" hidden/);
+  const page=pathToFileURL(join(dir,'entry.mjs'));
+  const moves=[];
+  const location={href:'https://example.invalid/play/?character=salem&api=webgpu#book',
+    toString(){return this.href;},replace(url){moves.push(url);this.href=url;}};
+  let label,focused;
+  const control=id=>({hidden:true,focus(){focused=id;}});
+  const nodes={loading:{},stage:{},error:{},redraw:control('redraw'),fallback:control('fallback'),
+    surface:{...control('surface'),style:{},setAttribute(k,v){this[k]=v;},
+      getAttribute:k=>k==='data-ink-webgl2-recovery'?label:null}};
+  for(const [name,value] of Object.entries({document:{getElementById:id=>nodes[id]},location})){
+    const prior=Object.getOwnPropertyDescriptor(globalThis,name);
+    Object.defineProperty(globalThis,name,{value,configurable:true});
+    t.after(()=>prior?Object.defineProperty(globalThis,name,prior):delete globalThis[name]);
+  }
+  await writeFile(page,code);
+  await writeFile(join(dir,'manifest.mjs'),'export default {size:{width:640,height:480},web_graphics:"both"};');
+  await writeFile(join(dir,'application.mjs'),'export function createApplication(surface,options){surface.started=options;}');
+  await import(page.href);
+  const {redraw,fallback,surface}=nodes;
+  const {onStall}=surface.started;
+  let draws=0;
+  onStall(()=>{draws++;});
+  assert.equal(fallback.hidden,true,'plain apps have no cold-start policy');
+  await redraw.onclick();
+  label='Open saved session';
+  let resume;
+  onStall(()=>new Promise(done=>{draws++;resume=done;}));
+  assert.equal(focused,'redraw');
+  assert.equal(fallback.textContent,label);
+  const stale=fallback.onclick,again=redraw.onclick;
+  const pending=again();
+  assert.ok(redraw.hidden&&fallback.hidden);
+  stale();await again();
+  resume();await pending;
+  assert.equal(draws,2);
+  assert.equal(focused,'surface');
+  assert.deepEqual(moves,[]);
+  onStall(()=>{throw Error('Overdue');});
+  await redraw.onclick();
+  assert.equal(nodes.error.textContent,'Overdue');
+  assert.ok(redraw.hidden&&!fallback.hidden);
+  assert.equal(focused,'fallback');
+  const restart=fallback.onclick;
+  stale();restart();restart();
+  assert.deepEqual(moves,['https://example.invalid/play/?character=salem&api=webgl2#book']);
+  await import(page.href+'?again');
+  assert.equal(surface.started.api,'webgl2');
+  surface.started.onStall(()=>{throw Error('Still stalled');});
+  await redraw.onclick();
+  assert.equal(fallback.hidden,true);
+  assert.equal(moves.length,1);
+});
+
 test('startup waits for presentation, reports failure and finishes exactly once',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'ink-startup-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
