@@ -60,3 +60,34 @@ test('slot order, duplicate suppression and disconnects are deterministic', () =
   pollPads(prior,[],push);
   assert.deepEqual(events,[21,4,8,4,8,21]);
 });
+
+test('another controller in a reused index starts with fresh edges between polls', () => {
+  const prior=new Map(), events=[];
+  const sample=(...pads)=>pollPads(prior,pads,(kind,data)=>events.push([kind,data]));
+  const first={...pad(3),id:'first'}, other={...pad(8),id:'unrelated'};
+  first.buttons[0].value=1;
+  first.axes[1]=-1;
+  other.axes[0]=0.5;
+  sample(first,other);
+  events.length=0;
+  // Browser samples may contain new objects for the same physical pad.
+  sample({...other},{...first});
+  assert.deepEqual(events,[]);
+  const replacement={...pad(3),id:'replacement'};
+  replacement.buttons[0].value=1;
+  replacement.axes[2]=0.25;
+  sample(other,replacement);
+  sample(other,replacement);
+  assert.deepEqual(events,[
+    ['Controller',{id:3,connected:false}],
+    ['Controller',{id:3,connected:true}],
+    ['Axis',{id:3,index:2,value:0.25}],
+    ['PadButton',{id:3,index:0,value:1}],
+  ]);
+  events.length=0;
+  sample(other,{...pad(3),id:'third'});
+  assert.deepEqual(events,[
+    ['Controller',{id:3,connected:false}],
+    ['Controller',{id:3,connected:true}],
+  ]);
+});
